@@ -1,14 +1,15 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import ipaddress
 import logging
 from pathlib import Path
 from uuid import uuid4
 import asyncio, secrets
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, BackgroundTasks
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, BackgroundTasks, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 from playwright.async_api import Browser, Playwright, async_playwright
-from backend.config import settings
+from backend.config import DEMO_EMAIL, DEMO_PASSWORD, settings
 from backend.database.mongo import db, initialize
 from backend.browser.fill import fill_safe
 from backend.browser.form_inspector import inspect
@@ -19,6 +20,12 @@ from backend.utils.url_validation import validate_job_url
 
 logger = logging.getLogger(__name__)
 browser_sessions: dict[str, tuple[Playwright, Browser]] = {}
+MANUAL_SUBMISSION_STATUSES = {
+    "Ready for review",
+    "Opened for manual entry",
+    "Awaiting final approval",
+    "Requires manual intervention",
+}
 
 @asynccontextmanager
 async def lifespan(app):
@@ -39,7 +46,18 @@ app.add_middleware(
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"],
     allow_headers=["Authorization", "Content-Type"],
+    allow_credentials=True,
 )
+
+@app.middleware("http")
+async def use_local_api_cookie(request: Request, call_next):
+    cookie_token=request.cookies.get("api_token")
+    if cookie_token and not request.headers.get("authorization"):
+        headers=list(request.scope["headers"])
+        headers.append((b"authorization",f"Bearer {cookie_token}".encode()))
+        request.scope["headers"]=headers
+    return await call_next(request)
+
 async def auth(authorization: str|None):
     if not settings.api_token or not secrets.compare_digest((authorization or "").removeprefix("Bearer "),settings.api_token): raise HTTPException(401,"Bearer token required")
     return "local-user"
@@ -47,12 +65,46 @@ class BatchIn(BaseModel): candidate_id:str; resume_id:str; urls:list[str]
 class ProfileIn(BaseModel): profile:dict
 class AnswersIn(BaseModel): answers:dict[str,str]
 class ApprovalIn(BaseModel): approved:bool
+class SessionLogin(BaseModel):
+    email: str
+    password: str
 
 @app.get('/api/health')
 async def health():
     try: await db.command("ping"); mongo=True
     except Exception: mongo=False
     return {"status":"ok" if mongo else "degraded","mongodb":mongo}
+@app.post('/api/session/login')
+async def session_login(body:SessionLogin,request:Request,response:Response):
+    client_host=request.client.host if request.client else ""
+    try:
+        if not ipaddress.ip_address(client_host).is_loopback:
+            raise HTTPException(403,"Demo login is available only from this machine")
+    except ValueError:
+        raise HTTPException(403,"Demo login is available only from this machine")
+    email_matches=secrets.compare_digest(body.email.strip().casefold(),DEMO_EMAIL)
+    password_matches=secrets.compare_digest(body.password.strip(),DEMO_PASSWORD)
+    if not email_matches or not password_matches:
+        raise HTTPException(401,"Invalid demo email or password. Use the credentials shown below the login form.")
+    response.set_cookie(
+        "api_token",
+        settings.api_token,
+        httponly=True,
+        secure=request.url.scheme=="https",
+        samesite="strict",
+        path="/api",
+    )
+    return {"name":"Demo User"}
+@app.post('/api/session/logout')
+async def session_logout(request:Request,response:Response):
+    response.delete_cookie(
+        "api_token",
+        httponly=True,
+        secure=request.url.scheme=="https",
+        samesite="strict",
+        path="/api",
+    )
+    return {"status":"ok"}
 @app.post('/api/resume/upload')
 async def upload(file:UploadFile=File(...),authorization:str|None=Header(None)):
     owner=await auth(authorization)
@@ -89,6 +141,54 @@ async def candidate_put(candidate_id:str,body:ProfileIn,authorization:str|None=H
     if owner!=candidate_id: raise HTTPException(403,"Forbidden")
     return await candidate(body,authorization)
 
+@app.get('/api/candidates/summary')
+async def candidate_summaries(authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    application_counts={}
+    async for application in db.applications.find(
+        {"candidate_id":owner},
+        {"resume_id":1,"application_status":1,"submission_confirmation":1},
+    ):
+        counts=application_counts.setdefault(
+            application["resume_id"],
+            {"applications_sent":0,"pending_count":0,"successful_count":0},
+        )
+        status=application.get("application_status")
+        if status in {"Submitting","Submitted"}:
+            counts["applications_sent"]+=1
+        if status=="Submitted" and application.get("submission_confirmation"):
+            counts["successful_count"]+=1
+        elif status in {
+            "Pending",
+            "Opening application page",
+            "Matching application fields with AI",
+            "Ready for review",
+            "Opened for manual entry",
+            "Awaiting final approval",
+            "Requires manual intervention",
+        }:
+            counts["pending_count"]+=1
+
+    summaries={}
+    async for resume in db.resumes.find(
+        {"candidate_id":owner},
+        {"resume_id":1,"parsed_profile.full_name":1},
+    ):
+        profile=resume.get("parsed_profile") or {}
+        name=str(profile.get("full_name") or "Unnamed candidate").strip() or "Unnamed candidate"
+        key=name.casefold()
+        summary=summaries.setdefault(key,{
+            "name":name,
+            "applications_sent":0,
+            "pending_count":0,
+            "successful_count":0,
+        })
+        for field,count in application_counts.get(resume["resume_id"],{}).items():
+            summary[field]+=count
+
+    candidates=sorted(summaries.values(),key=lambda item:item["name"].casefold())
+    return {"candidates":candidates}
+
 async def run_application(aid:str):
     a=await db.applications.find_one({"application_id":aid})
     if not a: return
@@ -119,6 +219,14 @@ async def run_application(aid:str):
 
         await page.route("**/*", guard_navigation)
         await page.goto(a["job_url"], wait_until="domcontentloaded", timeout=30000)
+        await page.bring_to_front()
+        await db.applications.update_one(
+            {"application_id":aid},
+            {"$set":{
+                "application_status":"Matching application fields with AI",
+                "updated_at":datetime.now(timezone.utc),
+            }},
+        )
         fields = await inspect(page)
         try:
             filled = await fill_safe(
@@ -202,6 +310,32 @@ async def cancel(application_id:str,authorization:str|None=Header(None)):
     owner=await auth(authorization); r=await db.applications.update_one({"application_id":application_id,"candidate_id":owner,"application_status":{"$nin":["Submitted","Submitting"]}},{"$set":{"application_status":"Cancelled","updated_at":datetime.now(timezone.utc)}})
     if not r.matched_count: raise HTTPException(409,"Cannot cancel; application missing or already submitting")
     return {"status":"Cancelled"}
+@app.post('/api/applications/{application_id}/confirm-submission')
+async def confirm_submission(application_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    application=await db.applications.find_one({"application_id":application_id,"candidate_id":owner})
+    if not application: raise HTTPException(404,"Application not found")
+    if application.get("application_status")=="Submitted" and application.get("submission_confirmation"):
+        return {"status":"Submitted","already_confirmed":True}
+    if application.get("application_status") not in MANUAL_SUBMISSION_STATUSES:
+        raise HTTPException(409,"Only an opened application can be marked as manually submitted")
+    confirmed_at=datetime.now(timezone.utc)
+    result=await db.applications.update_one(
+        {
+            "application_id":application_id,
+            "candidate_id":owner,
+            "application_status":{"$in":list(MANUAL_SUBMISSION_STATUSES)},
+        },
+        {"$set":{
+            "application_status":"Submitted",
+            "submission_confirmation":confirmed_at,
+            "approval_status":"Manually confirmed",
+            "updated_at":confirmed_at,
+        }},
+    )
+    if not result.matched_count:
+        raise HTTPException(409,"Application status changed; refresh and try again")
+    return {"status":"Submitted","already_confirmed":False}
 @app.get('/api/applications/{application_id}/questions')
 async def questions(application_id:str,authorization:str|None=Header(None)):
     a=await application_get(application_id,authorization); return {"questions":a.get("missing_information",[])}

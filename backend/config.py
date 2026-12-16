@@ -1,5 +1,8 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEMO_EMAIL = "demo@example.com"
+DEMO_PASSWORD = "DemoPass123!"
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
     mongodb_uri: str = "mongodb://localhost:27017"
