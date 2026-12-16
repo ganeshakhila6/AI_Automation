@@ -1,0 +1,18 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    mongodb_uri: str = "mongodb://localhost:27017"
+    database_name: str = "job_automation"
+    upload_dir: str = "uploads"
+    max_upload_mb: int = 10
+    api_token: str = "change-me"
+    openai_api_key: str = ""
+    redis_url: str = "redis://localhost:6379/0"
+    allowed_domains: str = ""
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen2.5:3b"
+    ollama_timeout_seconds: int = 120
+    @property
+    def domain_allowlist(self): return {x.strip().lower() for x in self.allowed_domains.split(",") if x.strip()}
+settings = Settings()

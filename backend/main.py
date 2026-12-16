@@ -1,0 +1,236 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+import logging
+from pathlib import Path
+from uuid import uuid4
+import asyncio, secrets
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, HttpUrl
+from playwright.async_api import Browser, Playwright, async_playwright
+from backend.config import settings
+from backend.database.mongo import db, initialize
+from backend.browser.fill import fill_safe
+from backend.browser.form_inspector import inspect
+from backend.browser.portal_detector import detect
+from backend.services.resume_parser import extract, profile
+from backend.services.field_mapper import LocalLLMError
+from backend.utils.url_validation import validate_job_url
+
+logger = logging.getLogger(__name__)
+browser_sessions: dict[str, tuple[Playwright, Browser]] = {}
+
+@asynccontextmanager
+async def lifespan(app):
+    await initialize()
+    Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        yield
+    finally:
+        sessions = list(browser_sessions.values())
+        browser_sessions.clear()
+        for playwright, browser in sessions:
+            if browser.is_connected():
+                await browser.close()
+            await playwright.stop()
+app=FastAPI(title="Job Application Assistant",version="0.1.0",lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+async def auth(authorization: str|None):
+    if not settings.api_token or not secrets.compare_digest((authorization or "").removeprefix("Bearer "),settings.api_token): raise HTTPException(401,"Bearer token required")
+    return "local-user"
+class BatchIn(BaseModel): candidate_id:str; resume_id:str; urls:list[str]
+class ProfileIn(BaseModel): profile:dict
+class AnswersIn(BaseModel): answers:dict[str,str]
+class ApprovalIn(BaseModel): approved:bool
+
+@app.get('/api/health')
+async def health():
+    try: await db.command("ping"); mongo=True
+    except Exception: mongo=False
+    return {"status":"ok" if mongo else "degraded","mongodb":mongo}
+@app.post('/api/resume/upload')
+async def upload(file:UploadFile=File(...),authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    name=Path(file.filename or "resume").name
+    if Path(name).suffix.lower() not in {'.pdf','.docx'}: raise HTTPException(415,"PDF or DOCX required")
+    data=await file.read(settings.max_upload_mb*1024*1024+1)
+    if len(data)>settings.max_upload_mb*1024*1024: raise HTTPException(413,"Resume exceeds size limit")
+    rid=str(uuid4()); path=Path(settings.upload_dir)/f"{rid}{Path(name).suffix.lower()}"; path.write_bytes(data)
+    try: text=extract(path)
+    except Exception as e: path.unlink(missing_ok=True); raise HTTPException(422,f"Could not parse resume: {e}")
+    doc={"resume_id":rid,"candidate_id":owner,"original_filename":name,"file_path":str(path),"extracted_text":text,"parsed_profile":profile(text),"upload_timestamp":datetime.now(timezone.utc)}
+    await db.resumes.insert_one(doc); return {k:v for k,v in doc.items() if k not in ('_id','file_path','extracted_text')}
+@app.get('/api/resume/{resume_id}')
+async def get_resume(resume_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); d=await db.resumes.find_one({"resume_id":resume_id,"candidate_id":owner},{"_id":0,"file_path":0,"extracted_text":0})
+    if not d: raise HTTPException(404,"Resume not found")
+    return d
+@app.put('/api/resume/{resume_id}/profile')
+async def edit_resume(resume_id:str,body:ProfileIn,authorization:str|None=Header(None)):
+    owner=await auth(authorization); r=await db.resumes.update_one({"resume_id":resume_id,"candidate_id":owner},{"$set":{"parsed_profile":body.profile}})
+    if not r.matched_count: raise HTTPException(404,"Resume not found")
+    return {"resume_id":resume_id,"profile":body.profile}
+@app.post('/api/candidate/profile')
+async def candidate(body:ProfileIn,authorization:str|None=Header(None)):
+    owner=await auth(authorization); await db.candidates.update_one({"candidate_id":owner},{"$set":{"candidate_id":owner,"structured_profile":body.profile,"updated_at":datetime.now(timezone.utc)},"$setOnInsert":{"created_at":datetime.now(timezone.utc)}},upsert=True); return {"candidate_id":owner,"profile":body.profile}
+@app.get('/api/candidate/profile/{candidate_id}')
+async def candidate_get(candidate_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    if owner!=candidate_id: raise HTTPException(403,"Forbidden")
+    d=await db.candidates.find_one({"candidate_id":owner},{"_id":0}); return d or {"candidate_id":owner,"structured_profile":{}}
+@app.put('/api/candidate/profile/{candidate_id}')
+async def candidate_put(candidate_id:str,body:ProfileIn,authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    if owner!=candidate_id: raise HTTPException(403,"Forbidden")
+    return await candidate(body,authorization)
+
+async def run_application(aid:str):
+    a=await db.applications.find_one({"application_id":aid})
+    if not a: return
+    await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Opening application page","updated_at":datetime.now(timezone.utc)}})
+    playwright = None
+    browser = None
+    keep_browser_open = False
+    try:
+        resume = await db.resumes.find_one(
+            {"resume_id": a["resume_id"], "candidate_id": a["candidate_id"]},
+            {"parsed_profile": 1, "extracted_text": 1},
+        )
+        if not resume:
+            raise RuntimeError("The reviewed resume profile could not be found.")
+
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(headless=False)
+        page = await browser.new_page()
+
+        async def guard_navigation(route, request):
+            if request.is_navigation_request():
+                try:
+                    await asyncio.to_thread(validate_job_url, request.url)
+                except HTTPException:
+                    await route.abort()
+                    return
+            await route.continue_()
+
+        await page.route("**/*", guard_navigation)
+        await page.goto(a["job_url"], wait_until="domcontentloaded", timeout=30000)
+        fields = await inspect(page)
+        try:
+            filled = await fill_safe(
+                page,
+                fields,
+                resume.get("extracted_text") or "",
+                resume.get("parsed_profile") or {},
+            )
+            llm_message = ""
+        except LocalLLMError as error:
+            filled = []
+            llm_message = f" Local LLM unavailable: {error}"
+        await page.bring_to_front()
+        status = "Ready for review" if filled else "Opened for manual entry"
+        details = (
+            f"Filled {len(filled)} matching profile fields. Review the page and "
+            f"complete any remaining fields yourself. Nothing was submitted.{llm_message}"
+            if filled
+            else (
+                "The application page is open. Complete the form yourself; "
+                f"nothing was submitted.{llm_message}"
+            )
+        )
+        await db.applications.update_one(
+            {"application_id": aid},
+            {"$set": {
+                "portal_type": detect(page.url),
+                "application_status": status,
+                "filled_field_count": len(filled),
+                "filled_field_labels": [item["label"] for item in filled],
+                "error_details": details,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
+        browser_sessions[aid] = (playwright, browser)
+
+        def release_browser_session():
+            session = browser_sessions.pop(aid, None)
+            if session:
+                asyncio.create_task(session[0].stop())
+
+        browser.on("disconnected", release_browser_session)
+        keep_browser_open = True
+    except Exception as e:
+        logger.exception("Could not open or fill application %s", aid)
+        await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Failed","error_details":str(e),"updated_at":datetime.now(timezone.utc)}})
+    finally:
+        if not keep_browser_open:
+            if browser and browser.is_connected():
+                await browser.close()
+            if playwright:
+                await playwright.stop()
+
+@app.post('/api/applications/start')
+async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=Header(None)):
+    owner=await auth(authorization)
+    if body.candidate_id!=owner: raise HTTPException(403,"Forbidden")
+    if not body.urls or len(body.urls)>20: raise HTTPException(422,"Provide 1–20 job URLs")
+    resume=await db.resumes.find_one({"resume_id":body.resume_id,"candidate_id":owner})
+    if not resume: raise HTTPException(404,"Resume not found")
+    urls=[validate_job_url(x) for x in body.urls]; bid=str(uuid4()); now=datetime.now(timezone.utc); ids=[]
+    for url in urls:
+        aid=str(uuid4()); ids.append(aid)
+        try: await db.applications.insert_one({"application_id":aid,"batch_id":bid,"candidate_id":owner,"resume_id":body.resume_id,"job_url":url,"company_name":None,"job_title":None,"portal_type":None,"application_status":"Pending","extracted_questions":[],"mapped_answers":[],"missing_information":[],"approval_status":"Not requested","submission_confirmation":None,"created_at":now,"updated_at":now})
+        except Exception: raise HTTPException(409,"Duplicate application URL")
+    await db.batches.insert_one({"batch_id":bid,"candidate_id":owner,"application_ids":ids,"total_applications":len(ids),"completed_applications":0,"failed_applications":0,"overall_status":"Processing","created_at":now})
+    for aid in ids: background.add_task(run_application,aid)
+    return {"batch_id":bid,"application_ids":ids,"status":"Processing"}
+@app.get('/api/applications/batch/{batch_id}')
+async def batch_get(batch_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); b=await db.batches.find_one({"batch_id":batch_id,"candidate_id":owner},{"_id":0})
+    if not b: raise HTTPException(404,"Batch not found")
+    b['applications']=[{k:v for k,v in x.items() if k!='_id'} async for x in db.applications.find({"batch_id":batch_id})]; return b
+@app.get('/api/applications/{application_id}')
+async def application_get(application_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); d=await db.applications.find_one({"application_id":application_id,"candidate_id":owner},{"_id":0})
+    if not d: raise HTTPException(404,"Application not found")
+    return d
+@app.post('/api/applications/{application_id}/cancel')
+async def cancel(application_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); r=await db.applications.update_one({"application_id":application_id,"candidate_id":owner,"application_status":{"$nin":["Submitted","Submitting"]}},{"$set":{"application_status":"Cancelled","updated_at":datetime.now(timezone.utc)}})
+    if not r.matched_count: raise HTTPException(409,"Cannot cancel; application missing or already submitting")
+    return {"status":"Cancelled"}
+@app.get('/api/applications/{application_id}/questions')
+async def questions(application_id:str,authorization:str|None=Header(None)):
+    a=await application_get(application_id,authorization); return {"questions":a.get("missing_information",[])}
+@app.post('/api/applications/{application_id}/answers')
+async def answers(application_id:str,body:AnswersIn,authorization:str|None=Header(None)):
+    owner=await auth(authorization); a=await db.applications.find_one({"application_id":application_id,"candidate_id":owner})
+    if not a: raise HTTPException(404,"Application not found")
+    await db.applications.update_one({"application_id":application_id},{"$set":{"user_answers":body.answers,"application_status":"Awaiting final approval","updated_at":datetime.now(timezone.utc)}})
+    return {"status":"Awaiting final approval"}
+@app.get('/api/applications/{application_id}/review')
+async def review(application_id:str,authorization:str|None=Header(None)):
+    a=await application_get(application_id,authorization)
+    return {"company_name":a.get("company_name"),"job_title":a.get("job_title"),"job_url":a["job_url"],"resume_id":a["resume_id"],"answers":a.get("mapped_answers",[]),"user_answers":a.get("user_answers",{}),"missing_fields":a.get("missing_information",[]),"warnings":a.get("warnings",[]),"status":a["application_status"]}
+@app.post('/api/applications/{application_id}/approve')
+async def approve(application_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); a=await db.applications.find_one({"application_id":application_id,"candidate_id":owner})
+    if not a: raise HTTPException(404,"Application not found")
+    if a["application_status"]!="Awaiting final approval": raise HTTPException(409,"Application is not ready for approval")
+    # Approval is recorded, but the submitter remains disabled until a portal-specific verified submit flow exists.
+    await db.applications.update_one({"application_id":application_id},{"$set":{"approval_status":"Approved","application_status":"Requires manual intervention","error_details":"Submission adapter is not configured; no submission was attempted.","updated_at":datetime.now(timezone.utc)}})
+    return {"status":"Requires manual intervention","submitted":False}
+@app.post('/api/applications/{application_id}/reject')
+async def reject(application_id:str,authorization:str|None=Header(None)):
+    owner=await auth(authorization); r=await db.applications.update_one({"application_id":application_id,"candidate_id":owner,"application_status":"Awaiting final approval"},{"$set":{"approval_status":"Rejected","application_status":"Cancelled","updated_at":datetime.now(timezone.utc)}})
+    if not r.matched_count: raise HTTPException(409,"Application is not awaiting approval")
+    return {"status":"Cancelled"}
+@app.get('/api/applications/{application_id}/status')
+async def status(application_id:str,authorization:str|None=Header(None)):
+    a=await application_get(application_id,authorization); return {"application_id":application_id,"status":a["application_status"],"error_details":a.get("error_details")}
+@app.get('/api/applications/batch/{batch_id}/status')
+async def batch_status(batch_id:str,authorization:str|None=Header(None)):
+    b=await batch_get(batch_id,authorization); return {"batch_id":batch_id,"applications":[{"application_id":a["application_id"],"status":a["application_status"]} for a in b["applications"]]}
