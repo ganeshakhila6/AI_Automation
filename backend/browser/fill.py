@@ -192,13 +192,41 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
     return None
 
 
+async def _fill_text_control(locator, value: str) -> bool:
+    try:
+        await locator.fill(value)
+    except PlaywrightError:
+        try:
+            await locator.evaluate(
+                """(element, text) => {
+                    const setter = Object.getOwnPropertyDescriptor(
+                        Object.getPrototypeOf(element), 'value'
+                    )?.set;
+                    if (setter) setter.call(element, text);
+                    else element.value = text;
+                    element.dispatchEvent(new Event('input', {bubbles: true}));
+                    element.dispatchEvent(new Event('change', {bubbles: true}));
+                }""",
+                value,
+            )
+        except PlaywrightError:
+            return False
+
+    await locator.dispatch_event("input")
+    await locator.dispatch_event("change")
+    try:
+        actual = (await locator.input_value()).strip()
+    except PlaywrightError:
+        actual = ""
+    return actual == value.strip()
+
+
 def _country_code_answer(field: dict, profile: dict) -> str | None:
     description = " ".join(
         str(field.get(key) or "") for key in ("label", "name", "placeholder", "context")
     ).casefold()
     if not re.search(r"(?:country.*(?:code|dial)|(?:code|dial).*(?:country|phone))", description):
         return None
-
     phone = str(profile.get("phone") or "")
     match = re.match(r"^\s*\+(\d{1,3})", phone)
     if match:
@@ -321,10 +349,12 @@ async def fill_safe(
                 if re.search(r"\b(?:phone|telephone|mobile)\b",
                              " ".join(str(field.get(key) or "") for key in ("label","name","placeholder")), re.I):
                     answer = _format_phone(answer, field)
-                await locator.fill(answer)
-                await locator.dispatch_event("input")
-                await locator.dispatch_event("change")
-            deterministic_filled.append({"index": field["index"], "label": field["label"]})
+                if not await _fill_text_control(locator, answer):
+                    continue
+            if field["tag"] != "select":
+                deterministic_filled.append({"index": field["index"], "label": field["label"]})
+            else:
+                deterministic_filled.append({"index": field["index"], "label": field["label"]})
         except PlaywrightError as error:
             logger.warning("Could not deterministically fill field %r: %s", field["label"], error)
 
@@ -355,10 +385,13 @@ async def fill_safe(
         text_answers = {}
     for index, value in text_answers.items():
         answers.setdefault(index, value)
+    deterministic_indexes = {item["index"] for item in deterministic_filled}
     filled = deterministic_filled
 
     for field in fields:
         if field.get("kind") == "resume_upload":
+            continue
+        if field["index"] in deterministic_indexes:
             continue
         answer = answers.get(field["index"])
         country_code_answer = _country_code_answer(field, profile)
@@ -419,7 +452,8 @@ async def fill_safe(
                 continue
         else:
             try:
-                await locator.fill(answer)
+                if not await _fill_text_control(locator, answer):
+                    continue
             except PlaywrightError as error:
                 logger.warning("Could not fill field %r: %s", field["label"], error)
                 continue
