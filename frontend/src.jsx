@@ -4,9 +4,21 @@ import './style.css';
 
 const API_BASE = '/api';
 
+function splitName(value) {
+  const parts = value.trim().split(/\s+/).filter(Boolean);
+  return {
+    first_name: parts[0] || null,
+    last_name: parts.length > 1 ? parts.slice(1).join(' ') : null,
+  };
+}
+
 function App() {
   const [loggedIn, setLoggedIn] = useState(false);
-  const [name, setName] = useState(() => localStorage.candidateName || '');
+  const storedName = localStorage.candidateName || '';
+  const storedNameParts = splitName(storedName);
+  const [name, setName] = useState(storedName);
+  const [firstName, setFirstName] = useState(storedNameParts.first_name || '');
+  const [lastName, setLastName] = useState(storedNameParts.last_name || '');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [resume, setResume] = useState('');
@@ -22,6 +34,8 @@ function App() {
   const isProcessing = apps.some((application) => [
     'Pending',
     'Opening application page',
+    'Waiting for manual consent',
+    'Waiting for manual login',
     'Matching application fields with AI',
   ].includes(application.application_status));
 
@@ -87,8 +101,11 @@ function App() {
       });
       localStorage.removeItem('token');
       const displayName = localStorage.candidateName || session.name;
+      const displayNameParts = splitName(displayName);
       localStorage.candidateName = displayName;
       setName(displayName);
+      setFirstName(displayNameParts.first_name || '');
+      setLastName(displayNameParts.last_name || '');
       setLoggedIn(true);
       setMessage('');
       setPassword('');
@@ -121,12 +138,23 @@ function App() {
       const data = await api('/resume/upload', { method: 'POST', body: form });
       setResume(data.resume_id);
       const parsedProfile = { ...data.parsed_profile };
-      const candidateName = name.trim() || parsedProfile.full_name || '';
-      if (candidateName) parsedProfile.full_name = candidateName;
+      const candidateName = [firstName.trim(), lastName.trim()].filter(Boolean).join(' ').trim()
+        || name.trim()
+        || parsedProfile.full_name
+        || '';
+      if (candidateName) {
+        Object.assign(parsedProfile, {
+          full_name: candidateName,
+          ...splitName(candidateName),
+        });
+      }
       setProfile(parsedProfile);
-      if (!name.trim() && candidateName) {
+      const candidateNameParts = splitName(candidateName);
+      if (candidateName) {
         setName(candidateName);
         localStorage.candidateName = candidateName;
+        setFirstName(candidateNameParts.first_name || '');
+        setLastName(candidateNameParts.last_name || '');
       }
       setMessage('Resume parsed; review and correct the fields below.');
     } catch (error) {
@@ -195,7 +223,7 @@ function App() {
       await refresh(data.batch_id);
       await refreshCandidates();
       setMessage(
-        'Playwright is opening the job page. Review the form in its browser window; ' +
+        'Opened a fresh Playwright page for each job URL. Review the form; ' +
           'unknown fields and submission are left to you.',
       );
     } catch (error) {
@@ -323,20 +351,48 @@ function App() {
                 <p>Review the name and upload a PDF or DOCX resume.</p>
               </div>
             </div>
-            <label>
-              Candidate name
-              <input
-                autoComplete="name"
-                placeholder="Candidate name"
-                value={name}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setName(value);
-                  localStorage.candidateName = value;
-                  setProfile((current) => current ? { ...current, full_name: value } : current);
-                }}
-              />
-            </label>
+            <div className="row">
+              <label>
+                First name
+                <input
+                  autoComplete="given-name"
+                  placeholder="First name"
+                  value={firstName}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setFirstName(value);
+                    const fullName = [value, lastName].filter((part) => part.trim()).join(' ').trim();
+                    setName(fullName);
+                    localStorage.candidateName = fullName;
+                    setProfile((current) => current ? {
+                      ...current,
+                      full_name: fullName,
+                      first_name: value,
+                    } : current);
+                  }}
+                />
+              </label>
+              <label>
+                Last name
+                <input
+                  autoComplete="family-name"
+                  placeholder="Last name"
+                  value={lastName}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setLastName(value);
+                    const fullName = [firstName, value].filter((part) => part.trim()).join(' ').trim();
+                    setName(fullName);
+                    localStorage.candidateName = fullName;
+                    setProfile((current) => current ? {
+                      ...current,
+                      full_name: fullName,
+                      last_name: value,
+                    } : current);
+                  }}
+                />
+              </label>
+            </div>
             <label>
               Resume file
               <input

@@ -1,9 +1,36 @@
+import asyncio
+import json
 import unittest
+from unittest.mock import patch
 
-from backend.services.field_mapper import _is_local_endpoint, validate_suggestions
+from backend.browser.fill import _format_phone
+
+from playwright.async_api import async_playwright
+
+from backend.services.field_mapper import (
+    _direct_profile_value,
+    _field_is_excluded,
+    _is_local_endpoint,
+    _normalize_model_suggestions,
+    map_fields_with_local_llm,
+    validate_suggestions,
+)
+from backend.browser.fill import upload_resume
 
 
 class LLMFieldMappingValidationTests(unittest.TestCase):
+    def test_separate_country_code_phone_field_uses_national_number(self):
+        field = {
+            "label": "Phone number",
+            "name": "phone",
+            "placeholder": "Phone number",
+            "type": "tel",
+        }
+        self.assertEqual(_format_phone("+91 9030226941", field), "9030226941")
+        self.assertEqual(_format_phone("919030226941", field), "9030226941")
+        self.assertEqual(_format_phone("+44 7700 900123", field), "7700900123")
+        self.assertEqual(_format_phone("0044 7700 900123", field), "7700900123")
+
     def setUp(self):
         self.fields = [
             {"index": 0, "label": "Applicant name", "tag": "input"},
@@ -41,11 +68,218 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         )
         self.assertEqual(answers, {})
 
+    def test_rejects_password_and_verification_code_answers(self):
+        fields = [
+            {"index": 0, "label": "Password", "tag": "input"},
+            {"index": 1, "label": "One-time verification code", "tag": "input"},
+        ]
+        answers = validate_suggestions(
+            fields,
+            [
+                {"index": 0, "value": "resume-password", "evidence": "resume-password"},
+                {"index": 1, "value": "123456", "evidence": "123456"},
+            ],
+            "resume-password\n123456",
+        )
+        self.assertEqual(answers, {})
+
     def test_accepts_only_local_llm_endpoints(self):
         self.assertTrue(_is_local_endpoint("http://127.0.0.1:11434"))
         self.assertFalse(_is_local_endpoint("http://localhost:11434"))
         self.assertFalse(_is_local_endpoint("https://api.example.com"))
         self.assertFalse(_is_local_endpoint("http://192.168.1.5:11434"))
+
+    def test_profile_aliases_match_case_and_field_name_variations(self):
+        reviewed_profile = {
+            "full_name": "Jordan Avery",
+            "first_name": "Jordan",
+            "email": "jordan@example.com",
+            "education": ["MSc Computer Science | Example University"],
+            "projects": ["Inventory API"],
+            "skills": ["Python", "FastAPI"],
+            "experience": ["Software Engineer | Northstar Systems | 2023-Present"],
+        }
+
+        self.assertEqual(
+            _direct_profile_value(
+                {"label": "CONTACT E-MAIL", "name": "emailAddress"},
+                reviewed_profile,
+            ),
+            "jordan@example.com",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "Given Name", "name": "firstName"}, reviewed_profile),
+            "Jordan",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "Name"}, reviewed_profile),
+            "Jordan Avery",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "Highest Education"}, reviewed_profile),
+            "MSc Computer Science | Example University",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "Projects"}, reviewed_profile),
+            "Inventory API",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "Most Recent Job Title"}, reviewed_profile),
+            "Software Engineer",
+        )
+
+    def test_sensitive_field_names_with_underscores_are_excluded(self):
+        self.assertTrue(
+            _field_is_excluded(
+                {
+                    "label": "Verification code",
+                    "name": "one_time_code",
+                }
+            )
+        )
+
+    def test_normalizes_model_answer_object_for_most_recent_employer(self):
+        suggestions = _normalize_model_suggestions(
+            {
+                "answers": {
+                    "8": {
+                        "answer": "Northstar Systems",
+                        "evidence_quote": (
+                            "Senior Engineer | Northstar Systems | 2023-Present"
+                        ),
+                    }
+                }
+            }
+        )
+        field = [{"index": 8, "label": "Most Recent Employer", "tag": "input"}]
+
+        self.assertEqual(
+            validate_suggestions(
+                field,
+                suggestions,
+                "Senior Engineer | Northstar Systems | 2023-Present",
+            ),
+            {8: "Northstar Systems"},
+        )
+
+    def test_employer_answers_must_not_include_role_or_date_columns(self):
+        field = [{"index": 0, "label": "Current Employer", "tag": "input"}]
+        evidence = "Senior Engineer | Northstar Systems | 2023-Present"
+
+        self.assertEqual(
+            validate_suggestions(
+                field,
+                [{"index": 0, "value": evidence, "evidence": evidence}],
+                evidence,
+            ),
+            {},
+        )
+        self.assertEqual(
+            validate_suggestions(
+                field,
+                [
+                    {
+                        "index": 0,
+                        "value": "Northstar Systems",
+                        "evidence": evidence,
+                    }
+                ],
+                evidence,
+            ),
+            {0: "Northstar Systems"},
+        )
+
+    def test_normalizes_stringified_answer_lists_and_rejects_bad_shapes(self):
+        self.assertEqual(
+            _normalize_model_suggestions(
+                {
+                    "answers": (
+                        '[{"field_index":"0","answer":"jordan@example.com",'
+                        '"quote":"Email: jordan@example.com"}]'
+                    )
+                }
+            ),
+            [
+                {
+                    "field_index": "0",
+                    "answer": "jordan@example.com",
+                    "quote": "Email: jordan@example.com",
+                    "index": 0,
+                    "value": "jordan@example.com",
+                    "evidence": "Email: jordan@example.com",
+                }
+            ],
+        )
+        self.assertIsNone(_normalize_model_suggestions({"answers": None}))
+
+    def test_invalid_model_answer_shape_falls_back_to_verified_profile_facts(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {
+                    "message": {
+                        "content": json.dumps({"answers": None}),
+                    }
+                }
+
+        class FakeAsyncClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def post(self, *args, **kwargs):
+                return FakeResponse()
+
+        with patch("backend.services.field_mapper.httpx.AsyncClient", FakeAsyncClient):
+            answers = asyncio.run(
+                map_fields_with_local_llm(
+                    [
+                        {
+                            "index": 0,
+                            "tag": "input",
+                            "label": "Contact E-mail",
+                        }
+                    ],
+                    "Email: jordan@example.com",
+                    {"email": "jordan@example.com"},
+                )
+            )
+
+        self.assertEqual(answers, {0: "jordan@example.com"})
+
+
+class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_resume_to_native_resume_file_input(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.4 test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    '<label>Upload Resume<input type="file" accept=".pdf,.docx"></label>'
+                )
+
+                uploaded = await upload_resume(page, str(resume_path))
+
+                self.assertTrue(uploaded)
+                self.assertEqual(
+                    (await page.locator('input[type="file"]').evaluate(
+                        "element => element.files.length"
+                    )),
+                    1,
+                )
+                await browser.close()
 
 
 if __name__ == "__main__":

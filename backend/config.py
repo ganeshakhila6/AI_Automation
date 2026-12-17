@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     allowed_domains: str = ""
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen2.5:3b"
-    ollama_timeout_seconds: int = 120
+    ollama_vision_model: str = ""
+    ollama_timeout_seconds: int = 300
+    ollama_num_ctx: int = 32768
     @property
     def domain_allowlist(self): return {x.strip().lower() for x in self.allowed_domains.split(",") if x.strip()}
 settings = Settings()

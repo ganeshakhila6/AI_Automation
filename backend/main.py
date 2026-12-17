@@ -8,25 +8,37 @@ import asyncio, secrets
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, BackgroundTasks, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
-from playwright.async_api import Browser, Playwright, async_playwright
+from playwright.async_api import Browser, Page, Playwright, async_playwright
+from playwright.async_api import Error as PlaywrightError
 from backend.config import DEMO_EMAIL, DEMO_PASSWORD, settings
 from backend.database.mongo import db, initialize
-from backend.browser.fill import fill_safe
-from backend.browser.form_inspector import inspect
+from backend.browser.fill import advance_if_page_valid, fill_safe
+from backend.browser.form_inspector import (
+    fill_login_email,
+    has_cookie_consent_banner,
+    has_application_fields,
+    inspect,
+    open_application_form,
+    wait_for_authentication,
+    wait_for_authentication_or_application_fields,
+    wait_for_application_fields,
+    wait_for_cookie_consent,
+)
 from backend.browser.portal_detector import detect
-from backend.services.resume_parser import extract, profile
+from backend.services.resume_parser import extract, merge_profile, profile
 from backend.services.field_mapper import LocalLLMError
 from backend.utils.url_validation import validate_job_url
 
 logger = logging.getLogger(__name__)
-browser_sessions: dict[str, tuple[Playwright, Browser]] = {}
+browser_sessions: dict[str, tuple[Playwright, Browser, Page]] = {}
+queued_application_ids: set[str] = set()
+running_application_ids: set[str] = set()
 MANUAL_SUBMISSION_STATUSES = {
     "Ready for review",
     "Opened for manual entry",
     "Awaiting final approval",
     "Requires manual intervention",
 }
-
 @asynccontextmanager
 async def lifespan(app):
     await initialize()
@@ -36,7 +48,7 @@ async def lifespan(app):
     finally:
         sessions = list(browser_sessions.values())
         browser_sessions.clear()
-        for playwright, browser in sessions:
+        for playwright, browser, _ in sessions:
             if browser.is_connected():
                 await browser.close()
             await playwright.stop()
@@ -161,6 +173,8 @@ async def candidate_summaries(authorization:str|None=Header(None)):
         elif status in {
             "Pending",
             "Opening application page",
+            "Waiting for manual consent",
+            "Waiting for manual login",
             "Matching application fields with AI",
             "Ready for review",
             "Opened for manual entry",
@@ -189,7 +203,26 @@ async def candidate_summaries(authorization:str|None=Header(None)):
     candidates=sorted(summaries.values(),key=lambda item:item["name"].casefold())
     return {"candidates":candidates}
 
+def queue_application(aid: str, background: BackgroundTasks) -> bool:
+    if aid in queued_application_ids or aid in running_application_ids:
+        return False
+    queued_application_ids.add(aid)
+    background.add_task(run_application, aid)
+    return True
+
+
 async def run_application(aid:str):
+    queued_application_ids.discard(aid)
+    if aid in running_application_ids:
+        return
+    running_application_ids.add(aid)
+    try:
+        await _run_application(aid)
+    finally:
+        running_application_ids.discard(aid)
+
+
+async def _run_application(aid:str):
     a=await db.applications.find_one({"application_id":aid})
     if not a: return
     await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Opening application page","updated_at":datetime.now(timezone.utc)}})
@@ -199,14 +232,19 @@ async def run_application(aid:str):
     try:
         resume = await db.resumes.find_one(
             {"resume_id": a["resume_id"], "candidate_id": a["candidate_id"]},
-            {"parsed_profile": 1, "extracted_text": 1},
+            {"parsed_profile": 1, "extracted_text": 1, "file_path": 1},
         )
         if not resume:
             raise RuntimeError("The reviewed resume profile could not be found.")
+        resume_text = resume.get("extracted_text") or ""
+        resume_profile = merge_profile(
+            resume_text,
+            resume.get("parsed_profile") or {},
+        )
 
         playwright = await async_playwright().start()
         browser = await playwright.chromium.launch(headless=False)
-        page = await browser.new_page()
+        context = await browser.new_context()
 
         async def guard_navigation(route, request):
             if request.is_navigation_request():
@@ -217,9 +255,137 @@ async def run_application(aid:str):
                     return
             await route.continue_()
 
-        await page.route("**/*", guard_navigation)
+        await context.route("**/*", guard_navigation)
+        page = await context.new_page()
         await page.goto(a["job_url"], wait_until="domcontentloaded", timeout=30000)
         await page.bring_to_front()
+
+        async def mark_page_closed(stage: str):
+            await db.applications.update_one(
+                {"application_id": aid},
+                {"$set": {
+                    "application_status": "Opened for manual entry",
+                    "error_details": (
+                        f"The Playwright page was closed during {stage}. "
+                        "Start a new attempt to continue; no credentials were stored."
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+
+        async def wait_for_manual_cookie_consent(current_page: Page) -> bool:
+            if current_page.is_closed():
+                await mark_page_closed("cookie consent")
+                return False
+            if not await has_cookie_consent_banner(current_page):
+                return not current_page.is_closed()
+
+            await db.applications.update_one(
+                {"application_id": aid},
+                {"$set": {
+                    "application_status": "Waiting for manual consent",
+                    "error_details": (
+                        "Choose Accept All or Reject All in the Playwright window. "
+                        "Automation will continue when the cookie banner closes."
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            await current_page.bring_to_front()
+            if await wait_for_cookie_consent(current_page):
+                return True
+            await mark_page_closed("cookie consent")
+            return False
+
+        async def open_application_page(current_page: Page) -> Page | None:
+            try:
+                opened_page = await open_application_form(current_page)
+            except PlaywrightError:
+                if current_page.is_closed():
+                    await mark_page_closed("application navigation")
+                    return None
+                raise
+            if opened_page.is_closed():
+                await mark_page_closed("application navigation")
+                return None
+            return opened_page
+
+        if not await wait_for_manual_cookie_consent(page):
+            return
+        opened_page = await open_application_page(page)
+        if opened_page is None:
+            return
+        page = opened_page
+
+        async def continue_after_login_check(current_page: Page) -> tuple[bool, list[dict]]:
+            if not await wait_for_manual_cookie_consent(current_page):
+                return False, []
+            manual_login_required, current_fields = (
+                await wait_for_authentication_or_application_fields(current_page)
+            )
+            if current_page.is_closed():
+                await mark_page_closed("application preparation")
+                return False, []
+            if not manual_login_required:
+                return True, current_fields
+
+            await fill_login_email(
+                current_page,
+                str(resume_profile.get("email") or "").strip(),
+            )
+            if current_page.is_closed():
+                await mark_page_closed("sign-in")
+                return False, []
+            await db.applications.update_one(
+                {"application_id": aid},
+                {"$set": {
+                    "application_status": "Waiting for manual login",
+                    "error_details": (
+                        "The resume email was filled when available. Enter any password or "
+                        "verification code manually in the Playwright window. These credentials "
+                        "are not collected or stored; automation will continue after sign-in."
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            await current_page.bring_to_front()
+            if not await wait_for_authentication(current_page):
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Opened for manual entry",
+                        "error_details": (
+                            "The Playwright page was closed before sign-in completed. "
+                            "Start a new attempt to continue; no credentials were stored."
+                        ),
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                return False, []
+            if not await wait_for_manual_cookie_consent(current_page):
+                return False, []
+            current_fields = await wait_for_application_fields(
+                current_page,
+                timeout_ms=15000,
+            )
+            if current_page.is_closed():
+                await mark_page_closed("application preparation")
+                return False, []
+            return True, current_fields
+
+        authentication_complete, fields = await continue_after_login_check(page)
+        if not authentication_complete:
+            return
+        if not has_application_fields(fields):
+            opened_page = await open_application_page(page)
+            if opened_page is None:
+                return
+            page = opened_page
+            authentication_complete, fields = await continue_after_login_check(page)
+            if not authentication_complete:
+                return
+            if not has_application_fields(fields):
+                fields = await wait_for_application_fields(page, timeout_ms=15000)
         await db.applications.update_one(
             {"application_id":aid},
             {"$set":{
@@ -227,47 +393,73 @@ async def run_application(aid:str):
                 "updated_at":datetime.now(timezone.utc),
             }},
         )
-        fields = await inspect(page)
+        advanced_pages = 0
         try:
-            filled = await fill_safe(
-                page,
-                fields,
-                resume.get("extracted_text") or "",
-                resume.get("parsed_profile") or {},
-            )
+            filled = []
             llm_message = ""
+            for _ in range(5):
+                if not has_application_fields(fields):
+                    break
+                page_filled = await fill_safe(
+                    page,
+                    fields,
+                    resume_text,
+                    resume_profile,
+                    resume_path=str(resume.get("file_path") or ""),
+                )
+                filled.extend(page_filled)
+                advanced = await advance_if_page_valid(page)
+                if not advanced:
+                    break
+                advanced_pages += 1
+                try:
+                    fields = await inspect(page)
+                except PlaywrightError:
+                    break
+                if not has_application_fields(fields):
+                    break
         except LocalLLMError as error:
             filled = []
             llm_message = f" Local LLM unavailable: {error}"
         await page.bring_to_front()
         status = "Ready for review" if filled else "Opened for manual entry"
-        details = (
-            f"Filled {len(filled)} matching profile fields. Review the page and "
-            f"complete any remaining fields yourself. Nothing was submitted.{llm_message}"
-            if filled
-            else (
-                "The application page is open. Complete the form yourself; "
-                f"nothing was submitted.{llm_message}"
+        if not has_application_fields(fields):
+            details = (
+                "The job page opened, but no application fields appeared after checking "
+                "for an Apply link. Open the application form manually. Nothing was submitted."
             )
-        )
+        elif filled:
+            details = (
+                f"Found {len(fields)} fields and filled {len(filled)} with matching resume "
+                f"facts. Page validation completed"
+                + (f" and {advanced_pages} validated Next/Continue step(s) were opened." if advanced_pages else "; Next/Continue was not activated.")
+                + f" Review the form; nothing was submitted.{llm_message}"
+            )
+        else:
+            details = (
+                f"Found {len(fields)} fields, but none had a verified resume match. "
+                f"Complete the remaining fields manually; nothing was submitted.{llm_message}"
+            )
         await db.applications.update_one(
             {"application_id": aid},
             {"$set": {
                 "portal_type": detect(page.url),
                 "application_status": status,
                 "filled_field_count": len(filled),
+                "field_count": len(fields),
                 "filled_field_labels": [item["label"] for item in filled],
                 "error_details": details,
                 "updated_at": datetime.now(timezone.utc),
             }},
         )
-        browser_sessions[aid] = (playwright, browser)
+        browser_sessions[aid] = (playwright, browser, page)
 
         def release_browser_session():
             session = browser_sessions.pop(aid, None)
             if session:
                 asyncio.create_task(session[0].stop())
 
+        page.on("close", release_browser_session)
         browser.on("disconnected", release_browser_session)
         keep_browser_open = True
     except Exception as e:
@@ -287,19 +479,52 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
     if not body.urls or len(body.urls)>20: raise HTTPException(422,"Provide 1–20 job URLs")
     resume=await db.resumes.find_one({"resume_id":body.resume_id,"candidate_id":owner})
     if not resume: raise HTTPException(404,"Resume not found")
-    urls=[validate_job_url(x) for x in body.urls]; bid=str(uuid4()); now=datetime.now(timezone.utc); ids=[]
+    urls=list(dict.fromkeys(validate_job_url(url) for url in body.urls))
+    bid=str(uuid4()); now=datetime.now(timezone.utc); ids=[]
     for url in urls:
-        aid=str(uuid4()); ids.append(aid)
-        try: await db.applications.insert_one({"application_id":aid,"batch_id":bid,"candidate_id":owner,"resume_id":body.resume_id,"job_url":url,"company_name":None,"job_title":None,"portal_type":None,"application_status":"Pending","extracted_questions":[],"mapped_answers":[],"missing_information":[],"approval_status":"Not requested","submission_confirmation":None,"created_at":now,"updated_at":now})
-        except Exception: raise HTTPException(409,"Duplicate application URL")
-    await db.batches.insert_one({"batch_id":bid,"candidate_id":owner,"application_ids":ids,"total_applications":len(ids),"completed_applications":0,"failed_applications":0,"overall_status":"Processing","created_at":now})
-    for aid in ids: background.add_task(run_application,aid)
-    return {"batch_id":bid,"application_ids":ids,"status":"Processing"}
+        aid=str(uuid4())
+        ids.append(aid)
+        await db.applications.insert_one({
+            "application_id":aid,
+            "batch_id":bid,
+            "candidate_id":owner,
+            "resume_id":body.resume_id,
+            "job_url":url,
+            "company_name":None,
+            "job_title":None,
+            "portal_type":None,
+            "application_status":"Pending",
+            "extracted_questions":[],
+            "mapped_answers":[],
+            "missing_information":[],
+            "approval_status":"Not requested",
+            "submission_confirmation":None,
+            "created_at":now,
+            "updated_at":now,
+        })
+        queue_application(aid,background)
+
+    await db.batches.insert_one({
+        "batch_id":bid,
+        "candidate_id":owner,
+        "application_ids":ids,
+        "total_applications":len(ids),
+        "completed_applications":0,
+        "failed_applications":0,
+        "overall_status":"Processing",
+        "created_at":now,
+    })
+    return {
+        "batch_id":bid,
+        "application_ids":ids,
+        "status":"Processing",
+    }
 @app.get('/api/applications/batch/{batch_id}')
 async def batch_get(batch_id:str,authorization:str|None=Header(None)):
     owner=await auth(authorization); b=await db.batches.find_one({"batch_id":batch_id,"candidate_id":owner},{"_id":0})
     if not b: raise HTTPException(404,"Batch not found")
-    b['applications']=[{k:v for k,v in x.items() if k!='_id'} async for x in db.applications.find({"batch_id":batch_id})]; return b
+    application_ids=b.get("application_ids",[])
+    b['applications']=[{k:v for k,v in x.items() if k!='_id'} async for x in db.applications.find({"candidate_id":owner,"application_id":{"$in":application_ids}})]; return b
 @app.get('/api/applications/{application_id}')
 async def application_get(application_id:str,authorization:str|None=Header(None)):
     owner=await auth(authorization); d=await db.applications.find_one({"application_id":application_id,"candidate_id":owner},{"_id":0})
