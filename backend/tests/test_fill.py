@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from backend.browser.fill import _format_phone
+from backend.browser.fill import _format_phone, FIELD_SELECTOR, _select_option_match
 
 from playwright.async_api import async_playwright
 
@@ -255,7 +255,82 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertEqual(answers, {0: "jordan@example.com"})
 
 
+class RegionOptionMatchingTests(unittest.TestCase):
+    def test_matches_state_region_aliases(self):
+        options = [
+            {"label": "Please select", "value": ""},
+            {"label": "Andhra Pradesh", "value": "IND-AP"},
+        ]
+        self.assertEqual(
+            _select_option_match(options, "Andhra Pradesh"),
+            options[1],
+        )
+        odisha_options = [
+            {"label": "Please select", "value": ""},
+            {"label": "Orissa", "value": "IND-OR"},
+        ]
+        self.assertEqual(
+            _select_option_match(odisha_options, "Odisha"),
+            odisha_options[1],
+        )
+
+
 class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uploads_to_ashby_system_resume_input(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.7 test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<label>Autofill from resume
+                           <input type="file" name="resume_autofill">
+                       </label>
+                       <label>Resume
+                           <input type="file" name="_systemfield_resume">
+                       </label>"""
+                )
+
+                uploaded = await upload_resume(page, str(resume_path))
+
+                self.assertTrue(uploaded)
+                first_count = await page.locator('input[type="file"]').nth(0).evaluate(
+                    "element => element.files.length"
+                )
+                second_count = await page.locator('input[type="file"]').nth(1).evaluate(
+                    "element => element.files.length"
+                )
+                self.assertEqual(first_count, 0)
+                self.assertEqual(second_count, 1)
+                await browser.close()
+
+    async def test_fill_selector_includes_file_input_for_inspected_index_alignment(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>Upload Resume<input type="file"></label>
+                   <label>First name<input name="first_name"></label>"""
+            )
+
+            inspected = await page.locator(
+                "input:not([type=hidden]):not([type=submit]):not([type=button]):"
+                "not([type=password]):not([type=checkbox]):"
+                "not([type=radio]):not([type=reset]):not([type=image]):"
+                "not([type=range]):not([disabled]), textarea:not([disabled]), "
+                "input[type=file]:not([disabled]), select:not([disabled]), "
+                "[role=combobox]:not([disabled]), [aria-haspopup=listbox]:not([disabled])"
+            ).count()
+            fill_selector_count = await page.locator(FIELD_SELECTOR).count()
+
+            self.assertEqual(inspected, 2)
+            self.assertEqual(fill_selector_count, 2)
+            await browser.close()
+
     async def test_upload_resume_to_native_resume_file_input(self):
         from pathlib import Path
         import tempfile

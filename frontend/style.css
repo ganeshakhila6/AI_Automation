@@ -242,6 +242,24 @@ input[type="file"] {
   background: #fafbfe;
 }
 
+.resume-upload-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.resume-upload-option {
+  margin: 14px 0 0;
+  padding: 14px;
+  border: 1px solid #dfe4ef;
+  border-radius: 10px;
+  background: #fafbfe;
+}
+
+.resume-upload-option input {
+  margin-top: 10px;
+}
+
 textarea {
   resize: vertical;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
@@ -433,6 +451,10 @@ aside {
 
   .url-row button {
     align-self: flex-start;
+  }
+
+  .resume-upload-options {
+    grid-template-columns: 1fr;
   }
 
   .button-primary {

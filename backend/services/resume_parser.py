@@ -35,7 +35,13 @@ SECTION_HEADING_NAMES = sorted(SECTION_HEADINGS, key=len, reverse=True)
 
 def extract(path: Path) -> str:
     if path.suffix.lower()==".pdf": return "\n".join(p.extract_text() or "" for p in PdfReader(path).pages)
-    if path.suffix.lower()==".docx": return "\n".join(p.text for p in Document(path).paragraphs)
+    if path.suffix.lower()==".docx":
+        document = Document(path)
+        sections = [p.text for p in document.paragraphs if p.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                sections.append(" | ".join(cell.text.strip() for cell in row.cells if cell.text.strip()))
+        return "\n".join(sections)
     raise ValueError("Only PDF and DOCX are supported")
 
 
@@ -74,6 +80,26 @@ def _split_name(full_name: str | None) -> tuple[str | None, str | None]:
     if not parts:
         return None, None
     return parts[0], " ".join(parts[1:]) or None
+
+
+INDIAN_STATES = (
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh",
+    "Goa", "Gujarat", "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka",
+    "Kerala", "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya", "Mizoram",
+    "Nagaland", "Odisha", "Orissa", "Punjab", "Rajasthan", "Sikkim",
+    "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand",
+    "West Bengal", "Andaman and Nicobar Islands", "Chandigarh",
+    "Dadra and Nagar Haveli", "Daman and Diu", "Delhi", "Jammu and Kashmir",
+    "Ladakh", "Lakshadweep", "Puducherry", "Pondicherry",
+)
+
+
+def infer_region(text: str) -> str | None:
+    normalized = re.sub(r"\s+", " ", text or "").strip()
+    for state in sorted(INDIAN_STATES, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(state)}\b", normalized, re.I):
+            return "Orissa" if state == "Odisha" else state
+    return None
 
 
 def _clean_section_lines(lines: list[str]) -> list[str]:
@@ -128,6 +154,7 @@ def profile(text: str) -> dict:
             ):
                 location = candidate
                 break
+    region = infer_region(location or text)
     return {
         "full_name": full_name or None,
         "first_name": first_name,
@@ -135,6 +162,9 @@ def profile(text: str) -> dict:
         "email": email.group(0) if email else None,
         "phone": phone.group(0) if phone else None,
         "location": location,
+        "state": region,
+        "region": region,
+        "province": region,
         "summary": "\n".join(_clean_section_lines(sections.get("summary", [])))[:2000] or None,
         "skills": _extract_skills(sections.get("skills", [])),
         "experience": _clean_section_lines(sections.get("experience", [])),
@@ -168,3 +198,122 @@ def merge_profile(text: str, saved_profile: dict) -> dict:
         elif value not in (None, ""):
             merged[key] = value
     return merged
+
+
+def _profile_key(label: str) -> str:
+    key = re.sub(r"[^a-z0-9]+", "_", label.strip().lower()).strip("_")
+    return key[:80]
+
+
+def supporting_profile(text: str) -> dict:
+    """Extract labeled fields and table-like key/value rows from supporting DOCX text."""
+    parsed = {}
+    qa_matches = re.finditer(
+        r"(?im)^Q\d+\.\s*(.+?)\s*\nA\.\s*(.+?)\s*(?=\nQ\d+\.\s*|\Z)",
+        text,
+    )
+    for match in qa_matches:
+        key = _profile_key(match.group(1))
+        value = match.group(2).strip()
+        if key and value:
+            parsed[key] = value
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.match(r"^https?://", line, re.I):
+            continue
+
+        separator = "|" if "|" in line else ":" if ":" in line else None
+        if not separator:
+            continue
+        label, value = line.split(separator, 1)
+        label = label.strip()
+        value = value.strip().strip(" |")
+        key = _profile_key(label)
+        if key and value:
+            parsed[key] = value
+
+    aliases = {
+        "linkedin": "linkedin_url",
+        "linkedin_url": "linkedin_url",
+        "linked_in": "linkedin_url",
+        "linked_in_url": "linkedin_url",
+        "github": "github_url",
+        "github_url": "github_url",
+        "git_hub": "github_url",
+        "git_hub_url": "github_url",
+        "current_location": "location",
+        "city": "location",
+        "address": "location",
+        "what_is_your_full_name": "full_name",
+        "what_is_your_email_address": "email",
+        "what_is_your_phone_number": "phone",
+        "what_is_your_current_total_ctc": "current_ctc",
+        "what_is_your_expected_ctc": "expected_ctc",
+        "what_is_your_notice_period": "notice_period_days",
+        "how_much_relevant_ai_genai_experience_do_you_have": "relevant_experience",
+        "how_much_total_experience_do_you_have": "total_experience",
+        "what_is_your_current_address": "location",
+        "current_address": "location",
+        "what_is_your_permanent_address": "permanent_address",
+        "state": "state",
+        "region": "region",
+        "province": "province",
+    }
+    normalized = {}
+    for key, value in parsed.items():
+        normalized_key = aliases.get(key, key)
+        normalized[normalized_key] = value
+    parsed = normalized
+    def q(pattern: str) -> str | None:
+        for key, value in parsed.items():
+            if re.search(pattern, key, re.I):
+                return value
+        return None
+
+    full_name = q(r"(?:what.*full.*name|full_name)")
+    current_ctc = q(r"(?:current.*total.*ctc|current_ctc)")
+    expected_ctc = q(r"(?:expected.*ctc)")
+    notice_period = q(r"(?:notice.*period)")
+    if full_name:
+        parsed["full_name"] = full_name
+        name_parts = full_name.split()
+        parsed["first_name"] = name_parts[0]
+        parsed["last_name"] = " ".join(name_parts[1:]) if len(name_parts) > 1 else None
+    if current_ctc:
+        match = re.search(r"[\d,.]+", current_ctc)
+        if match:
+            rupees = match.group(0).replace(",", "")
+            try:
+                lakhs = float(rupees) / 100000
+                parsed["current_ctc_lpa"] = f"{lakhs:.2f}".rstrip("0").rstrip(".")
+            except ValueError:
+                parsed["current_ctc_lpa"] = rupees
+    if expected_ctc:
+        match = re.search(r"[\d,.]+", expected_ctc)
+        if match:
+            rupees = match.group(0).replace(",", "")
+            try:
+                lakhs = float(rupees) / 100000
+                parsed["expected_ctc_lpa"] = f"{lakhs:.2f}".rstrip("0").rstrip(".")
+            except ValueError:
+                parsed["expected_ctc_lpa"] = rupees
+    if notice_period:
+        match = re.search(r"\d+", notice_period)
+        if match:
+            parsed["notice_period_days"] = match.group(0)
+    region = infer_region(
+        " ".join(
+            str(parsed.get(key) or "")
+            for key in ("location", "permanent_address", "state", "region", "province")
+        )
+        + "\n"
+        + text
+    )
+    if region:
+        parsed["state"] = region
+        parsed["region"] = region
+        parsed["province"] = region
+    return parsed

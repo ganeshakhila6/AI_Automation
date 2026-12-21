@@ -8,6 +8,59 @@ import backend.browser.form_inspector as form_inspector
 
 
 class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dismisses_cornerstone_save_progress_modal(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<dialog open>
+                    <p>To save your progress, you must be logged in.</p>
+                    <button onclick="this.closest('dialog').remove()">Cancel</button>
+                    <button>Log In or Create Account</button>
+                   </dialog>"""
+            )
+
+            dismissed = await form_inspector.dismiss_optional_save_progress_modal(page)
+
+            self.assertTrue(dismissed)
+            self.assertEqual(await page.locator("dialog").count(), 0)
+            await browser.close()
+
+    async def test_job_page_language_selector_is_not_application_form(self):
+        fields = [
+            {
+                "visible": True,
+                "type": "text",
+                "label": "Enter location or Language",
+                "name": "language-listbox",
+                "placeholder": "Enter location or Language",
+            },
+        ]
+        self.assertFalse(form_inspector.has_application_fields(fields))
+
+    async def test_personal_information_fields_are_application_form(self):
+        fields = [
+            {"visible": True, "type": "text", "label": "First Name*", "name": "", "placeholder": ""},
+            {"visible": True, "type": "text", "label": "Email*", "name": "", "placeholder": ""},
+        ]
+        self.assertTrue(form_inspector.has_application_fields(fields))
+
+    async def test_accepts_cookie_consent_automatically(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<section id="gdpr">
+                    <p>We use cookies.</p>
+                    <button onclick="this.closest('#gdpr').remove()">Accept All Cookies</button>
+                   </section>"""
+            )
+
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
+            await page.wait_for_timeout(300)
+            self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
+            await browser.close()
+
     async def test_follows_apply_link_and_waits_for_form_fields(self):
         original_validator = form_inspector.validate_job_url
         form_inspector.validate_job_url = lambda url: url
@@ -61,6 +114,117 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(form_inspector.has_application_fields(fields))
             self.assertEqual(fields[0]["label"], "Full name")
+            await browser.close()
+
+    async def test_clicks_submit_application_now_button(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                    document.body.innerHTML='<label>First name<input name=&quot;first_name&quot;></label>'
+                ">Submit your application now</button>"""
+            )
+
+            page = await form_inspector.open_application_form(page)
+            fields = await form_inspector.wait_for_application_fields(
+                page,
+                timeout_ms=1000,
+            )
+
+            self.assertTrue(form_inspector.has_application_fields(fields))
+            self.assertEqual(fields[0]["label"], "First name")
+            await browser.close()
+
+    async def test_follows_multiple_apply_actions_before_application_fields(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                    document.body.innerHTML='<button type=&quot;button&quot; id=&quot;continue&quot; onclick=&quot;document.body.innerHTML=\\'<label>Full name<input name=name></label>\\'&quot;>Continue to application</button>'
+                ">Apply now</button>"""
+            )
+
+            page = await form_inspector.open_application_form(page)
+            fields = await form_inspector.wait_for_application_fields(
+                page,
+                timeout_ms=1000,
+            )
+
+            self.assertTrue(form_inspector.has_application_fields(fields))
+            self.assertEqual(fields[0]["label"], "Full name")
+            await browser.close()
+
+    async def test_clicks_role_button_apply_link_with_blocking_overlays(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div id="cookie-banner">
+                    <button onclick="this.closest('#cookie-banner').remove()">Accept All</button>
+                   </div>
+                   <iframe id="phenom-chatbot-iframe" src="about:blank"></iframe>
+                   <a role="button" href="javascript:"
+                      onclick="document.body.innerHTML='<label>Full name<input name=name></label>'"
+                   >Apply Now</a>"""
+            )
+
+            page = await form_inspector.open_application_form(page)
+            fields = await form_inspector.wait_for_application_fields(
+                page,
+                timeout_ms=1000,
+            )
+
+            self.assertTrue(
+                form_inspector.has_application_fields(fields),
+                f"fields={fields!r}, body={await page.locator('body').inner_text()}",
+            )
+            self.assertEqual(fields[0]["label"], "Full name")
+            await browser.close()
+
+    async def test_accepts_phenom_cookie_and_clears_chatbot_before_apply(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div class="phw-dialog-backdrop active">
+                    <button onclick="this.closest('.phw-dialog-backdrop').remove()">Accept all cookies</button>
+                   </div>
+                   <div id="phenomChatbotWrapper"><p>Chatbot</p></div>
+                   <a role="button" href="javascript:"
+                      onclick="event.preventDefault(); document.body.innerHTML='<label>First name<input name=first_name></label>'"
+                   >Apply Now</a>"""
+            )
+
+            page = await form_inspector.open_application_form(page)
+            fields = await form_inspector.wait_for_application_fields(
+                page,
+                timeout_ms=2000,
+            )
+
+            self.assertTrue(form_inspector.has_application_fields(fields))
+            await browser.close()
+
+    async def test_clicks_workday_apply_manually_button(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h2>Start Your Application</h2>
+                   <button type="button" onclick="
+                    document.body.innerHTML='<h2>Create Account</h2><label>Email Address<input name=email></label>'
+                   ">Apply Manually</button>"""
+            )
+
+            page = await form_inspector.open_application_form(page)
+            fields = await form_inspector.wait_for_application_fields(
+                page,
+                timeout_ms=2000,
+            )
+
+            self.assertTrue(form_inspector.has_application_fields(fields))
+            self.assertEqual(fields[0]["label"], "Email Address")
             await browser.close()
 
     async def test_search_boxes_are_not_mistaken_for_application_forms(self):

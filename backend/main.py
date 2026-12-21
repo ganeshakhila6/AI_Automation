@@ -2,6 +2,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import ipaddress
 import logging
+import re
+from urllib.parse import urlparse
 from pathlib import Path
 from uuid import uuid4
 import asyncio, secrets
@@ -11,12 +13,15 @@ from pydantic import BaseModel, HttpUrl
 from playwright.async_api import Browser, Page, Playwright, async_playwright
 from playwright.async_api import Error as PlaywrightError
 from backend.config import DEMO_EMAIL, DEMO_PASSWORD, settings
-from backend.database.mongo import db, initialize
+from backend.database.postgres import db, initialize
 from backend.browser.fill import advance_if_page_valid, fill_safe
 from backend.browser.form_inspector import (
+    dismiss_optional_save_progress_modal,
     fill_login_email,
+    fill_portal_credentials,
     has_cookie_consent_banner,
     has_application_fields,
+    accept_cookie_consent,
     inspect,
     open_application_form,
     wait_for_authentication,
@@ -25,8 +30,14 @@ from backend.browser.form_inspector import (
     wait_for_cookie_consent,
 )
 from backend.browser.portal_detector import detect
-from backend.services.resume_parser import extract, merge_profile, profile
+from backend.services.resume_parser import extract, merge_profile, profile, supporting_profile as supporting_profile_from_text
+from backend.services.document_cache import cache_document, get_cached_document
 from backend.services.field_mapper import LocalLLMError
+from backend.services.portal_credentials import (
+    decrypt_password,
+    default_password,
+    encrypt_password,
+)
 from backend.utils.url_validation import validate_job_url
 
 logger = logging.getLogger(__name__)
@@ -46,6 +57,7 @@ async def lifespan(app):
     try:
         yield
     finally:
+        await db.close()
         sessions = list(browser_sessions.values())
         browser_sessions.clear()
         for playwright, browser, _ in sessions:
@@ -73,7 +85,11 @@ async def use_local_api_cookie(request: Request, call_next):
 async def auth(authorization: str|None):
     if not settings.api_token or not secrets.compare_digest((authorization or "").removeprefix("Bearer "),settings.api_token): raise HTTPException(401,"Bearer token required")
     return "local-user"
-class BatchIn(BaseModel): candidate_id:str; resume_id:str; urls:list[str]
+class BatchIn(BaseModel):
+    candidate_id: str
+    resume_id: str
+    supporting_document_id: str = ""
+    urls: list[str]
 class ProfileIn(BaseModel): profile:dict
 class AnswersIn(BaseModel): answers:dict[str,str]
 class ApprovalIn(BaseModel): approved:bool
@@ -83,9 +99,12 @@ class SessionLogin(BaseModel):
 
 @app.get('/api/health')
 async def health():
-    try: await db.command("ping"); mongo=True
-    except Exception: mongo=False
-    return {"status":"ok" if mongo else "degraded","mongodb":mongo}
+    try:
+        await db.command("ping")
+        postgres = True
+    except Exception:
+        postgres = False
+    return {"status":"ok" if postgres else "degraded","postgres":postgres}
 @app.post('/api/session/login')
 async def session_login(body:SessionLogin,request:Request,response:Response):
     client_host=request.client.host if request.client else ""
@@ -127,8 +146,80 @@ async def upload(file:UploadFile=File(...),authorization:str|None=Header(None)):
     rid=str(uuid4()); path=Path(settings.upload_dir)/f"{rid}{Path(name).suffix.lower()}"; path.write_bytes(data)
     try: text=extract(path)
     except Exception as e: path.unlink(missing_ok=True); raise HTTPException(422,f"Could not parse resume: {e}")
-    doc={"resume_id":rid,"candidate_id":owner,"original_filename":name,"file_path":str(path),"extracted_text":text,"parsed_profile":profile(text),"upload_timestamp":datetime.now(timezone.utc)}
-    await db.resumes.insert_one(doc); return {k:v for k,v in doc.items() if k not in ('_id','file_path','extracted_text')}
+    doc={"resume_id":rid,"candidate_id":owner,"original_filename":name,"file_path":str(path),"mime_type":file.content_type,"file_data":data,"extracted_text":text,"parsed_profile":profile(text),"upload_timestamp":datetime.now(timezone.utc)}
+    await db.resumes.insert_one(doc)
+    await cache_document("resume", rid, owner, {
+        "resume_id": rid,
+        "original_filename": name,
+        "extracted_text": text,
+        "parsed_profile": doc["parsed_profile"],
+    })
+    return {
+        k: v
+        for k, v in doc.items()
+        if k not in ('_id', 'file_path', 'extracted_text', 'file_data')
+    }
+
+@app.post('/api/supporting-document/upload')
+async def upload_supporting_document(file: UploadFile = File(...), authorization: str | None = Header(None)):
+    owner = await auth(authorization)
+    name = Path(file.filename or "candidate-information.docx").name
+    if Path(name).suffix.lower() != ".docx":
+        raise HTTPException(415, "Supporting candidate document must be DOCX")
+    data = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+    if len(data) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, "Supporting document exceeds size limit")
+    document_id = str(uuid4())
+    path = Path(settings.upload_dir) / f"{document_id}{Path(name).suffix.lower()}"
+    path.write_bytes(data)
+    try:
+        text = extract(path)
+    except Exception as error:
+        path.unlink(missing_ok=True)
+        raise HTTPException(422, f"Could not parse supporting DOCX: {error}")
+    document = {
+        "document_id": document_id,
+        "candidate_id": owner,
+        "document_type": "supporting_candidate_information",
+        "original_filename": name,
+        "file_path": str(path),
+        "file_data": data,
+        "extracted_text": text,
+        "upload_timestamp": datetime.now(timezone.utc),
+    }
+    parsed_supporting_profile = {
+        key: value
+        for key, value in profile(text).items()
+        if value not in (None, "", [])
+    }
+    parsed_supporting_profile.update(supporting_profile_from_text(text))
+    parsed_supporting_profile["supporting_document_text"] = text
+    document["parsed_profile"] = parsed_supporting_profile
+    await db.supporting_documents.insert_one(document)
+    await db.candidates.update_one(
+        {"candidate_id": owner},
+        {
+            "$set": {
+                "candidate_id": owner,
+                "structured_profile.supporting_document": parsed_supporting_profile,
+                "structured_profile.supporting_document_text": text,
+                "updated_at": datetime.now(timezone.utc),
+            },
+            "$setOnInsert": {"created_at": datetime.now(timezone.utc)},
+        },
+        upsert=True,
+    )
+    await cache_document("supporting", document_id, owner, {
+        "document_id": document_id,
+        "original_filename": name,
+        "extracted_text": text,
+        "parsed_profile": parsed_supporting_profile,
+    })
+    return {
+        **{k: v for k, v in document.items() if k not in ("_id", "file_path", "extracted_text", "file_data")},
+        "extracted_text": text,
+        "parsed_profile": parsed_supporting_profile,
+    }
 @app.get('/api/resume/{resume_id}')
 async def get_resume(resume_id:str,authorization:str|None=Header(None)):
     owner=await auth(authorization); d=await db.resumes.find_one({"resume_id":resume_id,"candidate_id":owner},{"_id":0,"file_path":0,"extracted_text":0})
@@ -236,11 +327,67 @@ async def _run_application(aid:str):
         )
         if not resume:
             raise RuntimeError("The reviewed resume profile could not be found.")
+        resume_path = Path(resume.get("file_path") or "")
+        if not resume_path.is_file():
+            stored_resume = await db.get_document_file("resume", resume["resume_id"])
+            if stored_resume and stored_resume.get("file_data"):
+                suffix = Path(stored_resume.get("original_filename") or "").suffix.lower() or ".pdf"
+                resume_path = Path(settings.upload_dir) / f"{resume['resume_id']}{suffix}"
+                resume_path.parent.mkdir(parents=True, exist_ok=True)
+                resume_path.write_bytes(bytes(stored_resume["file_data"]))
         resume_text = resume.get("extracted_text") or ""
         resume_profile = merge_profile(
             resume_text,
             resume.get("parsed_profile") or {},
         )
+        cached_resume = await get_cached_document("resume", a["resume_id"], a["candidate_id"])
+        if cached_resume:
+            resume_text = cached_resume.get("extracted_text") or resume_text
+            resume_profile = merge_profile(
+                resume_text,
+                cached_resume.get("parsed_profile") or resume.get("parsed_profile") or {},
+            )
+        supporting_text = ""
+        supporting_profile_data = {}
+        if a.get("supporting_document_id"):
+            cached_supporting = await get_cached_document(
+                "supporting",
+                a["supporting_document_id"],
+                a["candidate_id"],
+            )
+            supporting_document = await db.supporting_documents.find_one({
+                "document_id": a.get("supporting_document_id"),
+                "candidate_id": a["candidate_id"],
+            })
+            if not supporting_document and not cached_supporting:
+                raise RuntimeError("The supporting candidate DOCX could not be found.")
+            if cached_supporting:
+                supporting_text = cached_supporting.get("extracted_text") or ""
+                supporting_profile_data = cached_supporting.get("parsed_profile") or {}
+            elif supporting_document:
+                supporting_text = supporting_document.get("extracted_text") or ""
+                supporting_profile_data = (
+                    supporting_document.get("parsed_profile")
+                    or supporting_profile_from_text(supporting_text)
+                )
+        candidate_source_text = "RESUME:\n" + resume_text
+        if supporting_text:
+            candidate_source_text += "\n\nSUPPORTING CANDIDATE DOCX:\n" + supporting_text
+        resume_profile.update({
+            key: value
+            for key, value in supporting_profile_data.items()
+            if value not in (None, "")
+        })
+        candidate = await db.candidates.find_one({
+            "candidate_id": a["candidate_id"],
+        })
+        if candidate:
+            candidate_profile = candidate.get("structured_profile") or {}
+            resume_profile.update({
+                key: value
+                for key, value in candidate_profile.items()
+                if key != "supporting_document" and value not in (None, "")
+            })
 
         playwright = await async_playwright().start()
         browser = await playwright.chromium.launch(headless=False)
@@ -257,8 +404,33 @@ async def _run_application(aid:str):
 
         await context.route("**/*", guard_navigation)
         page = await context.new_page()
-        await page.goto(a["job_url"], wait_until="domcontentloaded", timeout=30000)
+        try:
+            await page.goto(a["job_url"], wait_until="domcontentloaded", timeout=15000)
+        except PlaywrightError as error:
+            if page.is_closed():
+                raise
+            logger.warning(
+                "Initial job-page navigation did not reach DOMContentLoaded: %s",
+                error,
+            )
+            await page.wait_for_timeout(500)
+        if not (page.url or "").startswith("https://"):
+            raise RuntimeError("The job page did not open.")
         await page.bring_to_front()
+        try:
+            visible_text = await page.locator("body").inner_text(timeout=1500)
+            if re.search(r"\b0\s+jobs?\b", visible_text, re.I):
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Failed",
+                        "error_details": "The job URL resolved to a search page with 0 jobs. The job may be closed or expired.",
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                return
+        except PlaywrightError:
+            pass
 
         async def mark_page_closed(stage: str):
             await db.applications.update_one(
@@ -280,12 +452,24 @@ async def _run_application(aid:str):
             if not await has_cookie_consent_banner(current_page):
                 return not current_page.is_closed()
 
+            if await accept_cookie_consent(current_page):
+                deadline = asyncio.get_running_loop().time() + 10
+                while (
+                    not current_page.is_closed()
+                    and await has_cookie_consent_banner(current_page)
+                    and asyncio.get_running_loop().time() < deadline
+                ):
+                    await current_page.wait_for_timeout(250)
+                if not await has_cookie_consent_banner(current_page):
+                    return not current_page.is_closed()
+
             await db.applications.update_one(
                 {"application_id": aid},
                 {"$set": {
                     "application_status": "Waiting for manual consent",
                     "error_details": (
-                        "Choose Accept All or Reject All in the Playwright window. "
+                        "Automatic cookie consent was unavailable or blocked. "
+                        "Choose an option in the Playwright window. "
                         "Automation will continue when the cookie banner closes."
                     ),
                     "updated_at": datetime.now(timezone.utc),
@@ -316,6 +500,7 @@ async def _run_application(aid:str):
         if opened_page is None:
             return
         page = opened_page
+        await dismiss_optional_save_progress_modal(page)
 
         async def continue_after_login_check(current_page: Page) -> tuple[bool, list[dict]]:
             if not await wait_for_manual_cookie_consent(current_page):
@@ -329,21 +514,59 @@ async def _run_application(aid:str):
             if not manual_login_required:
                 return True, current_fields
 
-            await fill_login_email(
+            portal_host = (urlparse(current_page.url).hostname or "").lower().rstrip(".")
+            portal_credential = await db.get_portal_credential(
+                a["candidate_id"],
+                portal_host,
+            )
+            email = (
+                (portal_credential or {}).get("email")
+                or str(resume_profile.get("email") or "").strip()
+            )
+            if portal_credential:
+                password = decrypt_password(portal_credential["password_encrypted"])
+            else:
+                password = default_password(str(resume_profile.get("first_name") or ""))
+
+            credentials_filled = await fill_portal_credentials(
                 current_page,
-                str(resume_profile.get("email") or "").strip(),
+                email,
+                password,
+            )
+            await db.save_portal_credential(
+                a["candidate_id"],
+                portal_host,
+                email,
+                encrypt_password(password),
+                bool((portal_credential or {}).get("account_created")),
             )
             if current_page.is_closed():
                 await mark_page_closed("sign-in")
                 return False, []
+            if credentials_filled:
+                for pattern in (
+                    r"\b(?:sign in|log in|continue|next|create account|register)\b",
+                ):
+                    continue_button = current_page.get_by_role(
+                        "button",
+                        name=re.compile(pattern, re.I),
+                    )
+                    if await continue_button.count():
+                        try:
+                            await continue_button.first.click(timeout=5000)
+                            await current_page.wait_for_timeout(1000)
+                            break
+                        except PlaywrightError:
+                            pass
             await db.applications.update_one(
                 {"application_id": aid},
                 {"$set": {
                     "application_status": "Waiting for manual login",
                     "error_details": (
-                        "The resume email was filled when available. Enter any password or "
-                        "verification code manually in the Playwright window. These credentials "
-                        "are not collected or stored; automation will continue after sign-in."
+                        "Portal credentials were filled from the encrypted candidate credential store "
+                        "or generated as <FirstName>@123 for a first-time portal login. "
+                        "Complete any password change, CAPTCHA, OTP, or MFA manually; "
+                        "credentials are encrypted at rest."
                     ),
                     "updated_at": datetime.now(timezone.utc),
                 }},
@@ -364,6 +587,7 @@ async def _run_application(aid:str):
                 return False, []
             if not await wait_for_manual_cookie_consent(current_page):
                 return False, []
+            await dismiss_optional_save_progress_modal(current_page)
             current_fields = await wait_for_application_fields(
                 current_page,
                 timeout_ms=15000,
@@ -385,7 +609,7 @@ async def _run_application(aid:str):
             if not authentication_complete:
                 return
             if not has_application_fields(fields):
-                fields = await wait_for_application_fields(page, timeout_ms=15000)
+                fields =                 await wait_for_application_fields(page, timeout_ms=6000)
         await db.applications.update_one(
             {"application_id":aid},
             {"$set":{
@@ -397,17 +621,18 @@ async def _run_application(aid:str):
         try:
             filled = []
             llm_message = ""
-            for _ in range(5):
+            for _ in range(3):
                 if not has_application_fields(fields):
                     break
                 page_filled = await fill_safe(
                     page,
                     fields,
-                    resume_text,
+                    candidate_source_text,
                     resume_profile,
-                    resume_path=str(resume.get("file_path") or ""),
+                    resume_path=str(resume_path),
                 )
                 filled.extend(page_filled)
+                await dismiss_optional_save_progress_modal(page)
                 advanced = await advance_if_page_valid(page)
                 if not advanced:
                     break
@@ -479,6 +704,13 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
     if not body.urls or len(body.urls)>20: raise HTTPException(422,"Provide 1–20 job URLs")
     resume=await db.resumes.find_one({"resume_id":body.resume_id,"candidate_id":owner})
     if not resume: raise HTTPException(404,"Resume not found")
+    if body.supporting_document_id:
+        supporting_document = await db.supporting_documents.find_one({
+            "document_id": body.supporting_document_id,
+            "candidate_id": owner,
+        })
+        if not supporting_document:
+            raise HTTPException(404, "Supporting candidate DOCX not found")
     urls=list(dict.fromkeys(validate_job_url(url) for url in body.urls))
     bid=str(uuid4()); now=datetime.now(timezone.utc); ids=[]
     for url in urls:
@@ -489,6 +721,7 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
             "batch_id":bid,
             "candidate_id":owner,
             "resume_id":body.resume_id,
+            "supporting_document_id":body.supporting_document_id,
             "job_url":url,
             "company_name":None,
             "job_title":None,

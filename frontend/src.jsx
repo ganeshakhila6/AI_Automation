@@ -22,6 +22,7 @@ function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [resume, setResume] = useState('');
+  const [supportingDocument, setSupportingDocument] = useState('');
   const [profile, setProfile] = useState(null);
   const [urls, setUrls] = useState(['']);
   const [batch, setBatch] = useState(null);
@@ -31,13 +32,6 @@ function App() {
   const [starting, setStarting] = useState(false);
   const [activePage, setActivePage] = useState('apply');
   const hasJobUrls = urls.some((url) => url.trim());
-  const isProcessing = apps.some((application) => [
-    'Pending',
-    'Opening application page',
-    'Waiting for manual consent',
-    'Waiting for manual login',
-    'Matching application fields with AI',
-  ].includes(application.application_status));
 
   const api = async (path, options = {}) => {
     let response;
@@ -123,6 +117,7 @@ function App() {
     } finally {
       setLoggedIn(false);
       setResume('');
+      setSupportingDocument('');
       setProfile(null);
       setBatch(null);
       setApps([]);
@@ -148,7 +143,14 @@ function App() {
           ...splitName(candidateName),
         });
       }
-      setProfile(parsedProfile);
+      setProfile((current) => {
+        const supportingDocument = current?.supporting_document;
+        return {
+          ...parsedProfile,
+          ...(supportingDocument?.parsed_profile || {}),
+          ...(supportingDocument ? { supporting_document: supportingDocument } : {}),
+        };
+      });
       const candidateNameParts = splitName(candidateName);
       if (candidateName) {
         setName(candidateName);
@@ -157,6 +159,28 @@ function App() {
         setLastName(candidateNameParts.last_name || '');
       }
       setMessage('Resume parsed; review and correct the fields below.');
+    } catch (error) {
+      setMessage(error.message);
+    }
+  }
+
+  async function uploadSupportingDocument(file) {
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const data = await api('/supporting-document/upload', { method: 'POST', body: form });
+      setSupportingDocument(data.document_id);
+      setProfile((current) => ({
+        ...(current || {}),
+        ...(data.parsed_profile || {}),
+        supporting_document: {
+          document_id: data.document_id,
+          original_filename: data.original_filename,
+          parsed_profile: data.parsed_profile || {},
+          extracted_text: data.extracted_text || '',
+        },
+      }));
+      setMessage('Supporting candidate DOCX parsed and stored.');
     } catch (error) {
       setMessage(error.message);
     }
@@ -187,17 +211,17 @@ function App() {
   }
 
   useEffect(() => {
-    if (!batch || !isProcessing) return undefined;
+    if (!batch) return undefined;
     const interval = window.setInterval(() => {
       refresh(batch);
     }, 2000);
     return () => window.clearInterval(interval);
-  }, [batch, isProcessing]);
+  }, [batch]);
 
   async function start() {
     const jobUrls = urls.map((url) => url.trim()).filter(Boolean);
-    if (!resume) {
-      setMessage('Upload a PDF or DOCX resume before starting.');
+    if (!resume || !supportingDocument) {
+      setMessage('Upload a resume and supporting candidate DOCX before starting.');
       return;
     }
     if (!jobUrls.length) {
@@ -216,6 +240,7 @@ function App() {
         body: JSON.stringify({
           candidate_id: 'local-user',
           resume_id: resume,
+          supporting_document_id: supportingDocument,
           urls: jobUrls,
         }),
       });
@@ -348,7 +373,7 @@ function App() {
               <span className="step-number">01</span>
               <div>
                 <h2>Candidate and resume</h2>
-                <p>Review the name and upload a PDF or DOCX resume.</p>
+                <p>Review the name and upload a PDF or DOCX resume plus the supporting candidate DOCX.</p>
               </div>
             </div>
             <div className="row">
@@ -393,14 +418,24 @@ function App() {
                 />
               </label>
             </div>
-            <label>
-              Resume file
-              <input
-                type="file"
-                accept=".pdf,.docx"
-                onChange={(event) => event.target.files[0] && upload(event.target.files[0])}
-              />
-            </label>
+            <div className="resume-upload-options">
+              <label className="resume-upload-option">
+                Upload resume (PDF or DOCX)
+                <input
+                  type="file"
+                  accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  onChange={(event) => event.target.files[0] && upload(event.target.files[0])}
+                />
+              </label>
+              <label className="resume-upload-option">
+                Supporting candidate DOCX
+                <input
+                  type="file"
+                  accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  onChange={(event) => event.target.files[0] && uploadSupportingDocument(event.target.files[0])}
+                />
+              </label>
+            </div>
             {profile && (
               <div className="profile-editor">
                 <label htmlFor="reviewed-profile">Parsed profile (review and edit)</label>
@@ -444,10 +479,10 @@ function App() {
             ))}
             <div className="form-actions">
               <button className="button-secondary" onClick={() => setUrls([...urls, ''])}>Add another URL</button>
-              {!resume && <p>Upload a resume to enable application preparation.</p>}
+              {(!resume || !supportingDocument) && <p>Upload a resume and supporting DOCX to enable application preparation.</p>}
               {resume && !hasJobUrls && <p>Enter an HTTPS job URL to continue.</p>}
             </div>
-            <button className="button-primary" disabled={!resume || !hasJobUrls || starting} onClick={start}>
+            <button className="button-primary" disabled={!resume || !supportingDocument || !hasJobUrls || starting} onClick={start}>
               {starting ? 'Opening job pages...' : 'Start applications'}
             </button>
           </section>
@@ -492,6 +527,15 @@ function App() {
                   )}
                 </article>
               ))}
+              {apps.length === 0 && (
+                <article className="application-card">
+                  <div className="application-card-heading">
+                    <h3>Loading application status...</h3>
+                    <span className="status-pill">Starting</span>
+                  </div>
+                  <p>The automation batch was created. Status and Playwright progress will appear here shortly.</p>
+                </article>
+              )}
             </section>
           )}
         </>

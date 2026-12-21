@@ -1,6 +1,6 @@
 import asyncio
 from backend.workers.celery_app import celery
-from backend.database.mongo import db
+from backend.database.postgres import db
 from backend.main import run_application
 
 @celery.task(name="process_application")

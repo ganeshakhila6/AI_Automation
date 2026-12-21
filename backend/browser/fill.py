@@ -1,5 +1,6 @@
 import logging
 import re
+import asyncio
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
@@ -17,6 +18,7 @@ FIELD_SELECTOR = (
     "not([type=password]):not([type=checkbox]):"
     "not([type=radio]):not([type=reset]):not([type=image]):"
     "not([type=range]):not([disabled]), textarea:not([disabled]), "
+    "input[type=file]:not([disabled]), "
     "select:not([disabled]), [role=combobox]:not([disabled]), "
     "[aria-haspopup=listbox]:not([disabled])"
 )
@@ -49,6 +51,13 @@ async def upload_resume(page: Page, resume_path: str) -> bool:
     file_inputs = page.locator('input[type="file"]')
     for index in range(await file_inputs.count()):
         locator = file_inputs.nth(index)
+        input_name = (await locator.get_attribute("name") or "").casefold()
+        input_id = (await locator.get_attribute("id") or "").casefold()
+        if "_systemfield_resume" in input_name or "_systemfield_resume" in input_id:
+            await locator.set_input_files(resume_path)
+            return True
+    for index in range(await file_inputs.count()):
+        locator = file_inputs.nth(index)
         if not await locator.is_enabled():
             continue
         attributes = " ".join(
@@ -64,7 +73,8 @@ async def upload_resume(page: Page, resume_path: str) -> bool:
                 ],
             )
         )
-        if re_resume_field(attributes):
+        input_name = (await locator.get_attribute("name") or "").casefold()
+        if re_resume_field(attributes) or "_systemfield_resume" in input_name:
             await locator.set_input_files(resume_path)
             return True
 
@@ -152,10 +162,22 @@ def _format_phone(value: str, field: dict) -> str:
 
 def _select_option_match(options: list[dict], answer: str) -> dict | None:
     answer_normalized = _normalized_option(answer)
+    answer_aliases = {
+        "andhra pradesh": ("andhra pradesh", "ap"),
+        "arunachal pradesh": ("arunachal pradesh", "ar"),
+        "jammu and kashmir": ("jammu and kashmir", "jammu kashmir", "jk"),
+        "odisha": ("odisha", "orissa"),
+        "orissa": ("orissa", "odisha"),
+        "puducherry": ("puducherry", "pondicherry"),
+        "pondicherry": ("pondicherry", "puducherry"),
+        "uttar pradesh": ("uttar pradesh", "up"),
+    }
+    answer_aliases_for_value = answer_aliases.get(answer_normalized, (answer_normalized,))
+    answer_aliases_for_value = answer_aliases.get(answer_normalized, (answer_normalized,))
     for candidate in options:
-        if _normalized_option(candidate.get("label", "")) == answer_normalized:
-            return candidate
-        if candidate.get("value") and _normalized_option(candidate["value"]) == answer_normalized:
+        candidate_label = _normalized_option(candidate.get("label", ""))
+        candidate_value = _normalized_option(candidate.get("value", ""))
+        if candidate_label in answer_aliases_for_value or candidate_value in answer_aliases_for_value:
             return candidate
     answer_compact = re.sub(r"[^a-z0-9]", "", answer.casefold())
     for candidate in options:
@@ -167,11 +189,46 @@ def _select_option_match(options: list[dict], answer: str) -> dict | None:
     return None
 
 
+async def _select_native_option_reliably(
+    locator,
+    option: dict,
+    page: Page,
+) -> bool:
+    for _ in range(3):
+        try:
+            if not await locator.is_visible() or not await locator.is_enabled():
+                await page.wait_for_timeout(500)
+                continue
+            if option.get("value"):
+                await locator.select_option(value=option["value"])
+            else:
+                await locator.select_option(label=option["label"])
+            await locator.evaluate(
+                "element => { "
+                "element.dispatchEvent(new Event('input',{bubbles:true,composed:true})); "
+                "element.dispatchEvent(new Event('change',{bubbles:true,composed:true})); "
+                "}"
+            )
+            await page.wait_for_timeout(500)
+            selected_value = await locator.input_value()
+            if not option.get("value") or selected_value == option["value"]:
+                return True
+        except PlaywrightError:
+            await page.wait_for_timeout(500)
+    return False
+
+
 def _basic_profile_answer(field: dict, profile: dict) -> str | None:
     description = " ".join(
         str(field.get(key) or "")
         for key in ("label", "name", "placeholder", "context", "autocomplete")
     ).casefold()
+    if re.search(r"\b(?:state|province|region|county|administrative division)\b", description):
+        return (
+            profile.get("state")
+            or profile.get("region")
+            or profile.get("province")
+        )
     if re.search(r"\b(?:first|given|forename)\b.*\b(?:name|nombre)\b", description):
         return profile.get("first_name")
     if re.search(r"\b(?:last|family|surname)\b.*\b(?:name|nombre)\b", description):
@@ -196,21 +253,7 @@ async def _fill_text_control(locator, value: str) -> bool:
     try:
         await locator.fill(value)
     except PlaywrightError:
-        try:
-            await locator.evaluate(
-                """(element, text) => {
-                    const setter = Object.getOwnPropertyDescriptor(
-                        Object.getPrototypeOf(element), 'value'
-                    )?.set;
-                    if (setter) setter.call(element, text);
-                    else element.value = text;
-                    element.dispatchEvent(new Event('input', {bubbles: true}));
-                    element.dispatchEvent(new Event('change', {bubbles: true}));
-                }""",
-                value,
-            )
-        except PlaywrightError:
-            return False
+        pass
 
     await locator.dispatch_event("input")
     await locator.dispatch_event("change")
@@ -218,7 +261,27 @@ async def _fill_text_control(locator, value: str) -> bool:
         actual = (await locator.input_value()).strip()
     except PlaywrightError:
         actual = ""
-    return actual == value.strip()
+    if actual == value.strip():
+        return True
+
+    try:
+        await locator.evaluate(
+            """(element, text) => {
+                const prototype = Object.getPrototypeOf(element);
+                const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+                if (setter) setter.call(element, text);
+                else element.value = text;
+                element.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+                element.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+            }""",
+            value,
+        )
+        await locator.dispatch_event("input")
+        await locator.dispatch_event("change")
+        actual = (await locator.input_value()).strip()
+        return actual == value.strip()
+    except PlaywrightError:
+        return False
 
 
 def _country_code_answer(field: dict, profile: dict) -> str | None:
@@ -277,14 +340,7 @@ async def _repair_invalid_fields(page: Page, fields: list[dict], answers: dict[i
             option = _select_option_match(field.get("options", []), str(answer or ""))
             if option:
                 try:
-                    if option.get("value"):
-                        await locator.select_option(value=option["value"])
-                    else:
-                        await locator.select_option(label=option["label"])
-                    await locator.evaluate(
-                        "element => { element.dispatchEvent(new Event('input',{bubbles:true})); "
-                        "element.dispatchEvent(new Event('change',{bubbles:true})); }"
-                    )
+                    await _select_native_option_reliably(locator, option, page)
                 except PlaywrightError:
                     pass
         elif re.search(r"\b(?:phone|telephone|mobile)\b", description, re.I) or field.get("type") == "tel":
@@ -335,14 +391,8 @@ async def fill_safe(
                 option = _select_option_match(field.get("options", []), answer)
                 if not option:
                     continue
-                if option.get("value"):
-                    await locator.select_option(value=option["value"])
-                else:
-                    await locator.select_option(label=option["label"])
-                await locator.evaluate(
-                    "element => { element.dispatchEvent(new Event('input',{bubbles:true})); "
-                    "element.dispatchEvent(new Event('change',{bubbles:true})); }"
-                )
+                if not await _select_native_option_reliably(locator, option, page):
+                    continue
             else:
                 if (await locator.input_value()).strip():
                     continue
@@ -368,23 +418,42 @@ async def fill_safe(
             field["options"] = await _custom_dropdown_options(page, locator)
 
     try:
-        screenshot = await page.screenshot(full_page=True)
-        answers = await map_fields_with_page_vision(
-            screenshot,
-            fields,
-            resume_text,
-            profile,
-        )
-    except LocalLLMError as error:
-        logger.warning("Vision mapping unavailable; continuing without it: %s", error)
-        answers = {}
-    try:
-        text_answers = await map_fields_with_local_llm(fields, resume_text, profile)
-    except LocalLLMError as error:
-        logger.warning("Text/DOM mapping supplement failed: %s", error)
-        text_answers = {}
+        screenshot = await page.screenshot(full_page=False)
+    except PlaywrightError:
+        screenshot = b""
+
+    async def vision_mapping():
+        if not screenshot:
+            return {}
+        try:
+            return await map_fields_with_page_vision(
+                screenshot,
+                fields,
+                resume_text,
+                profile,
+            )
+        except LocalLLMError as error:
+            logger.warning("Vision mapping unavailable; continuing without it: %s", error)
+            return {}
+
+    async def text_mapping():
+        try:
+            return await map_fields_with_local_llm(fields, resume_text, profile)
+        except LocalLLMError as error:
+            logger.warning("Text/DOM mapping supplement failed: %s", error)
+            return {}
+
+    answers, text_answers = await asyncio.gather(
+        vision_mapping(),
+        text_mapping(),
+    )
     for index, value in text_answers.items():
         answers.setdefault(index, value)
+    logger.info(
+        "Field mapping completed: %d of %d fields mapped",
+        len(answers),
+        len(fields),
+    )
     deterministic_indexes = {item["index"] for item in deterministic_filled}
     filled = deterministic_filled
 
@@ -434,25 +503,19 @@ async def fill_safe(
             if option is None:
                 continue
             try:
-                selected = False
-                if option.get("value"):
-                    try:
-                        await locator.select_option(value=option["value"])
-                        selected = True
-                    except PlaywrightError:
-                        pass
-                if not selected:
-                    await locator.select_option(label=option["label"])
-                await locator.evaluate(
-                    "element => { element.dispatchEvent(new Event('input', {bubbles:true})); "
-                    "element.dispatchEvent(new Event('change', {bubbles:true})); }"
-                )
+                if not await _select_native_option_reliably(locator, option, page):
+                    continue
             except PlaywrightError as error:
                 logger.warning("Could not fill select field %r: %s", field["label"], error)
                 continue
         else:
             try:
                 if not await _fill_text_control(locator, answer):
+                    logger.warning(
+                        "Could not verify fill for field %r (index %s)",
+                        field["label"],
+                        field["index"],
+                    )
                     continue
             except PlaywrightError as error:
                 logger.warning("Could not fill field %r: %s", field["label"], error)

@@ -1,16 +1,24 @@
 # Job Application Assistant
 
-Backend API (FastAPI) and minimal React interface for reviewing a resume and preparing job applications. Playwright opens each HTTPS job page in a visible Chromium window and fills clearly matched, empty fields from the reviewed profile and can attach the uploaded resume to resume/CV file inputs. It does not answer unknown questions, bypass CAPTCHA, or submit forms. When a sign-in page is detected, it can fill the login email from the resume and wait for the user to enter any password or verification code manually. Passwords and verification codes are never collected by the app or stored in MongoDB.
+Backend API (FastAPI) and minimal React interface for reviewing a resume and preparing job applications. Playwright opens each HTTPS job page in a visible Chromium window and fills clearly matched, empty fields from the reviewed profile and can attach the uploaded resume to resume/CV file inputs. It does not answer unknown questions, bypass CAPTCHA, or submit forms. When a sign-in page is detected, it can fill the login email from the resume and wait for the user to enter any password or verification code manually. Passwords and verification codes are never collected by the app or stored in PostgreSQL.
 
 ## Start
 
-1. Install Python 3.12+, MongoDB, Redis, and Node.js.
-2. `Copy-Item .env.example .env` and set a long random `API_TOKEN`.
+Run the complete local stack from Windows:
+
+```bat
+start-dev.bat
+```
+
+This starts PostgreSQL, Redis, Ollama, the FastAPI backend, and the Vite frontend in separate terminals.
+
+1. Install Python 3.12+, PostgreSQL, Redis, and Node.js.
+2. `Copy-Item .env.example .env`; set `API_TOKEN` and `POSTGRES_URI` for the `AI_Automation_DB` database.
 3. `python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r backend/requirements.txt`
 4. `playwright install chromium`
 5. Install Ollama and download the text model with `ollama pull qwen2.5:3b`. Screenshot-guided filling requires `ollama pull qwen2.5vl:7b`; set `OLLAMA_VISION_MODEL=qwen2.5vl:7b` in `.env`.
 Set `OLLAMA_NUM_CTX=32768` to give vision/text requests enough context.
-6. Start Ollama, MongoDB, and Redis services.
+6. Start Ollama, PostgreSQL, and Redis services.
 7. `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001` (API at localhost:8001; do not use `--reload` on Windows because Playwright needs subprocess support)
 8. In another terminal: `cd frontend; npm install; npm run dev` (UI at localhost:5173)
 
