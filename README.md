@@ -1,6 +1,6 @@
 # Job Application Assistant
 
-Backend API (FastAPI) and minimal React interface for reviewing a resume and preparing job applications. Playwright opens each HTTPS job page in a visible Chromium window and fills clearly matched, empty fields from the reviewed profile and can attach the uploaded resume to resume/CV file inputs. It does not answer unknown questions, bypass CAPTCHA, or submit forms. When a sign-in page is detected, it can fill the login email from the resume and wait for the user to enter any password or verification code manually. Passwords and verification codes are never collected by the app or stored in PostgreSQL.
+FastAPI backend and React interface for preparing job applications with separate employee and candidate accounts. The local employee demo login remains available. Candidates can create and sign into their own account with an email and password, then manage their own resume, supporting documents, application history, and optional Gmail/Microsoft mailbox connections. Candidate records share normalized PostgreSQL tables keyed by candidate ID; API authorization scopes reads and writes to the candidate or assigned employee rather than creating a physical table per candidate.
 
 ## Start
 
@@ -12,16 +12,43 @@ start-dev.bat
 
 This starts PostgreSQL, Redis, Ollama, the FastAPI backend, and the Vite frontend in separate terminals.
 
-1. Install Python 3.12+, PostgreSQL, Redis, and Node.js.
-2. `Copy-Item .env.example .env`; set `API_TOKEN` and `POSTGRES_URI` for the `AI_Automation_DB` database.
+1. Install Python 3.12+, PostgreSQL, Memurai, and Node.js.
+2. `Copy-Item .env.example .env`; set `API_TOKEN` and `POSTGRES_URI` for the `AI_Automation_DB` database. Keep PostgreSQL, Memurai, and Ollama installed and available locally.
 3. `python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r backend/requirements.txt`
 4. `playwright install chromium`
 5. Install Ollama and download the text model with `ollama pull qwen2.5:3b`. Screenshot-guided filling requires `ollama pull qwen2.5vl:7b`; set `OLLAMA_VISION_MODEL=qwen2.5vl:7b` in `.env`.
 Set `OLLAMA_NUM_CTX=32768` to give vision/text requests enough context.
-6. Start Ollama, PostgreSQL, and Redis services.
+6. Start PostgreSQL, Memurai, and Ollama. `start-dev.bat` can start the Memurai service and Ollama when they are installed.
 7. `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001` (API at localhost:8001; do not use `--reload` on Windows because Playwright needs subprocess support)
 8. In another terminal: `cd frontend; npm install; npm run dev` (UI at localhost:5173)
 
-Use the demo login shown on the login page: `demo@example.com` / `DemoPass123!`. These public demo credentials are for local testing only and are not suitable for deployment. The UI proxies `/api` requests to localhost:8001; keep both development servers running. API docs: `http://localhost:8001/docs`. Page 1 lets you edit the candidate name, upload a resume and add HTTPS job links. Each Start click creates a fresh application attempt and opens a new Playwright page for each distinct URL in that request. If the URL is a job details page, the browser follows a recognized Apply link or a non-submit Apply button and waits for the application fields. If the company requires sign-in, the resume email is filled when available; the user must enter passwords or verification codes directly in the Playwright window. The automation resumes after sign-in, but credentials are never stored. Page 2 shows sent, pending and successful counts; after submitting manually on the job site, confirm it in the application progress card to update the counts. The app never submits forms on your behalf. The local Ollama model compares field labels, names, placeholders and accessible form context with resume facts semantically, including aliases such as e-mail/contact email and most-recent-employer/company. It selects a recent employer only when the resume chronology supports it. Every filled value must have exact resume evidence; sensitive, consent, ambiguous or unsupported fields remain blank. Resume data is sent only to the local Ollama endpoint, which must be a loopback address. Job URLs must resolve to public IP addresses. `ALLOWED_DOMAINS` is empty by default for local development; set it to comma-separated domain suffixes (for example, `greenhouse.io,lever.co`) to restrict destinations in deployment.
+### Redis-compatible service on Windows
 
-Celery worker entry point: `celery -A backend.workers.celery_app.celery worker --loglevel=INFO`. Batch requests currently use FastAPI background tasks; production wiring to Celery and LangGraph checkpoints remains incomplete. CAPTCHA/MFA and auth barriers require manual handling. Do not use with real candidate data until multi-user auth, rate limiting, isolated storage and audit retention are deployed.
+Install Memurai Developer from an Administrator terminal:
+
+```powershell
+winget install --id Memurai.MemuraiDeveloper --exact
+```
+
+Memurai installs as a Windows service on port `6379`. Check or start it, then verify:
+
+```powershell
+net start Memurai
+memurai-cli ping
+```
+
+The CLI should print `PONG`. The app uses the Redis protocol at `localhost:6379`.
+
+For local testing only, the employee demo login is `demo@example.com` / `DemoPass123!`. Candidate accounts must be registered normally or created by an employee; no candidate demo account is included.
+
+### Multi-user setup
+
+1. Configure a long random `API_TOKEN`, the PostgreSQL connection, and a generated Fernet key for `CREDENTIALS_ENCRYPTION_KEY` in `.env`. Never commit `.env`.
+2. To provision the first administrator, set `BOOTSTRAP_SUPER_ADMIN_EMAIL` and a unique `BOOTSTRAP_SUPER_ADMIN_PASSWORD` (at least 6 characters) before starting the backend. Startup creates the account only if that email does not already exist; remove the bootstrap values after provisioning.
+3. Sign in as the super-admin to create employee/admin accounts and assign candidates. Candidates register independently from the Candidate login screen. Employees only select from their assigned candidates in the application workflow.
+4. Configure candidate Google OAuth with `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` (or `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`), the mailbox callback URI (`GOOGLE_MAILBOX_REDIRECT_URI` or `GOOGLE_REDIRECT_URI`), and only the Gmail read-only scope. Configure Microsoft OAuth for its redirect URI and delegated `User.Read` / `Mail.Read` permissions. The separate platform Gmail sender and redirect URI are only needed for the optional invitation API, not candidate self-registration. No live provider credentials are included in this repository.
+5. Candidates upload their resume and optional supporting document once from the candidate dashboard. The latest uploads are reused automatically for later applications; uploading another file replaces the current version while keeping prior versions available to view or download. Candidates can manage these documents and connect or disconnect mailbox access from their dashboard. OAuth state is short-lived and single-use; mailbox tokens are encrypted at rest and the connected address must match the candidate account email. Matching mailbox consent marks the candidate email as verified; it is optional and not required for candidate sign-in.
+
+The UI proxies `/api` requests to localhost:8001; keep both development servers running. API docs: `http://localhost:8001/docs`. When a login page presents a recognized OTP field, the application checks the candidate's connected Google mailbox for a recent, unique code addressed to that candidate and correlated with the job/login domain. The code is entered only in a recognized OTP field; ambiguous, unavailable, Microsoft, CAPTCHA, password-change, or unsupported login steps remain manual. OTP values are not stored or logged. `OTP_WAIT_SECONDS` and `OTP_POLL_INTERVAL_SECONDS` configure the bounded Gmail polling window. The app never submits job applications on your behalf; users must review and submit manually on the job site. Batch requests still use FastAPI background tasks; Celery/Redis is configured but is not yet the application dispatcher. The local Ollama model compares field labels, names, placeholders and accessible form context with resume facts semantically. Sensitive, consent, ambiguous or unsupported fields remain blank. Resume data is sent only to the local Ollama endpoint, which must be a loopback address. Job URLs must resolve to public IP addresses. `ALLOWED_DOMAINS` is empty by default for local development; set it to comma-separated domain suffixes (for example, `greenhouse.io,lever.co`) to restrict destinations in deployment.
+
+Celery worker entry point: `celery -A backend.workers.celery_app.celery worker --loglevel=INFO`. Batch requests currently use FastAPI background tasks; production wiring to Celery and LangGraph checkpoints remains incomplete. CAPTCHA/MFA and auth barriers require manual handling. Before production use, add deployment-grade rate limiting, secure secret management, retention controls, and security review.

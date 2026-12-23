@@ -1,9 +1,22 @@
 import unittest
 
-from backend.services.resume_parser import merge_profile, profile, supporting_profile
+from backend.services.resume_parser import (
+    extract_portal_password,
+    merge_profile,
+    profile,
+    supporting_profile,
+)
 
 
 class ResumeProfileExtractionTests(unittest.TestCase):
+    def test_extracts_voluntary_identity_answers(self):
+        supporting = supporting_profile(
+            "Q52. What is your gender?\nA. Female\n"
+            "Q55. Do you have a disability?\nA. No"
+        )
+        self.assertEqual(supporting["gender"], "Female")
+        self.assertEqual(supporting["disability"], "No")
+
     def test_extracts_state_as_region_alias(self):
         supporting = supporting_profile(
             "What is your current address?\n"
@@ -28,12 +41,45 @@ class ResumeProfileExtractionTests(unittest.TestCase):
         supporting = supporting_profile(
             "Work authorization: H1B\nPreferred location | Seattle\n"
             "LinkedIn: https://linkedin.com/in/example\n"
+            "Portal password: Akhila@123\n"
             "GitHub: https://github.com/example\n"
         )
         self.assertEqual(supporting["work_authorization"], "H1B")
         self.assertEqual(supporting["preferred_location"], "Seattle")
+        self.assertEqual(supporting["portal_password"], "Akhila@123")
         self.assertEqual(supporting["linkedin_url"], "https://linkedin.com/in/example")
         self.assertEqual(supporting["github_url"], "https://github.com/example")
+
+    def test_extracts_password_from_pdf_style_text(self):
+        cases = (
+            "Portal Password: Joshua@123",
+            "Account password | Milton@2026",
+            "Q56. What is the job portal password?\nA. Application@456",
+        )
+        for text in cases:
+            supporting = supporting_profile(text)
+            self.assertEqual(
+                supporting["portal_password"],
+                ("Joshua@123" if text.startswith("Portal")
+                 else "Milton@2026" if text.startswith("Account")
+                 else "Application@456"),
+            )
+
+    def test_resolves_password_from_profile_or_pdf_text(self):
+        self.assertEqual(
+            extract_portal_password(
+                {},
+                "Additional portal information\nPortal Password: Secure@2026",
+            ),
+            "Secure@2026",
+        )
+
+    def test_extracts_wavelyt_date_of_birth(self):
+        supporting = supporting_profile(
+            "What is your date of birth (DD/MM/YYYY)?\n"
+            "A. 03/05/2003"
+        )
+        self.assertEqual(supporting["date_of_birth"], "03/05/2003")
 
     def test_extracts_labeled_and_header_locations(self):
         labeled = profile("Avery Jordan\nLocation: Hyderabad, India\navery@example.com")

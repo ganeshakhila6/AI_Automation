@@ -73,6 +73,7 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
             applications=self.applications,
             batches=self.batches,
             resumes=self.resumes,
+            write_audit_log=AsyncMock(),
         )
 
     async def asyncTearDown(self):

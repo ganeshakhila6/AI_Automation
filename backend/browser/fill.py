@@ -10,6 +10,7 @@ from backend.services.field_mapper import (
     map_fields_with_local_llm,
     map_fields_with_page_vision,
 )
+from backend.browser.form_inspector import accept_terms_checkboxes
 
 logger = logging.getLogger(__name__)
 
@@ -48,35 +49,45 @@ async def upload_resume(page: Page, resume_path: str) -> bool:
     if not resume_path:
         return False
 
-    file_inputs = page.locator('input[type="file"]')
-    for index in range(await file_inputs.count()):
-        locator = file_inputs.nth(index)
-        input_name = (await locator.get_attribute("name") or "").casefold()
-        input_id = (await locator.get_attribute("id") or "").casefold()
-        if "_systemfield_resume" in input_name or "_systemfield_resume" in input_id:
-            await locator.set_input_files(resume_path)
-            return True
-    for index in range(await file_inputs.count()):
-        locator = file_inputs.nth(index)
-        if not await locator.is_enabled():
-            continue
-        attributes = " ".join(
-            filter(
-                None,
-                [
-                    await locator.get_attribute("name"),
-                    await locator.get_attribute("id"),
-                    await locator.get_attribute("accept"),
-                    await locator.evaluate(
-                        "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
-                    ),
-                ],
+    for frame in page.frames:
+        file_inputs = frame.locator('input[type="file"]')
+        for index in range(await file_inputs.count()):
+            locator = file_inputs.nth(index)
+            input_name = (await locator.get_attribute("name") or "").casefold()
+            input_id = (await locator.get_attribute("id") or "").casefold()
+            if "_systemfield_resume" in input_name or "_systemfield_resume" in input_id:
+                await locator.set_input_files(resume_path)
+                try:
+                    from backend.browser.form_inspector import accept_data_privacy_agreement
+                    await accept_data_privacy_agreement(page)
+                except ImportError:
+                    pass
+                return True
+        for index in range(await file_inputs.count()):
+            locator = file_inputs.nth(index)
+            if not await locator.is_enabled():
+                continue
+            attributes = " ".join(
+                filter(
+                    None,
+                    [
+                        await locator.get_attribute("name"),
+                        await locator.get_attribute("id"),
+                        await locator.get_attribute("accept"),
+                        await locator.evaluate(
+                            "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
+                        ),
+                    ],
+                )
             )
-        )
-        input_name = (await locator.get_attribute("name") or "").casefold()
-        if re_resume_field(attributes) or "_systemfield_resume" in input_name:
-            await locator.set_input_files(resume_path)
-            return True
+            if re_resume_field(attributes):
+                await locator.set_input_files(resume_path)
+                try:
+                    from backend.browser.form_inspector import accept_data_privacy_agreement
+                    await accept_data_privacy_agreement(page)
+                except ImportError:
+                    pass
+                return True
 
     # Some portals hide the native input; use an associated resume/CV button
     # and attach the file through the resulting file chooser.
@@ -162,6 +173,12 @@ def _format_phone(value: str, field: dict) -> str:
 
 def _select_option_match(options: list[dict], answer: str) -> dict | None:
     answer_normalized = _normalized_option(answer)
+    voluntary_aliases = {
+        "no disability": ("i don't wish to answer", "no i don't have a disability"),
+        "no": ("no", "no i don't have a disability"),
+        "female": ("female", "woman"),
+        "male": ("male", "man"),
+    }
     answer_aliases = {
         "andhra pradesh": ("andhra pradesh", "ap"),
         "arunachal pradesh": ("arunachal pradesh", "ar"),
@@ -216,6 +233,76 @@ async def _select_native_option_reliably(
         except PlaywrightError:
             await page.wait_for_timeout(500)
     return False
+
+
+async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
+    filled = []
+    radios = page.locator('input[type="radio"]')
+    count = await radios.count()
+    for index in range(count):
+        locator = radios.nth(index)
+        if not await locator.is_visible() or not await locator.is_enabled():
+            continue
+        try:
+            label = await locator.evaluate(
+                """element => {
+                    const texts = [];
+                    if (element.labels) {
+                        texts.push(...[...(element.labels)].map(label => label.innerText || ''));
+                    }
+                    texts.push(element.getAttribute('aria-label') || '');
+                    return texts.join(' ').replace(/\\s+/g, ' ').trim();
+                }"""
+            )
+        except PlaywrightError:
+            continue
+
+        description = label.casefold()
+        answer = None
+        disability = profile.get("disability")
+        gender = profile.get("gender")
+        veteran = profile.get("veteran_status")
+        previous_employee = profile.get("previous_employee")
+
+        if re.search(r"\bdisability\b", description):
+            if isinstance(disability, str):
+                normalized = disability.strip().casefold()
+                if normalized == "no":
+                    answer = "no i don't have a disability"
+                elif normalized == "yes":
+                    answer = "yes i have a disability"
+                elif "wish" in normalized:
+                    answer = "i don't wish to answer"
+        elif re.search(r"\b(?:gender|sex)\b", description):
+            if isinstance(gender, str):
+                answer = gender.strip().casefold()
+        elif re.search(r"\bveteran\b", description):
+            if isinstance(veteran, str):
+                answer = veteran.strip().casefold()
+        elif re.search(r"\b(?:previous|former)\b.*\b(?:employee|worked)\b", description):
+            if isinstance(previous_employee, str):
+                answer = previous_employee.strip().casefold()
+
+        if not answer:
+            continue
+        normalized_answer = _normalized_option(answer)
+        if (
+            normalized_answer not in _normalized_option(description)
+            and not all(
+                term in _normalized_option(description)
+                for term in re.findall(r"[a-z0-9]+", normalized_answer)
+                if len(term) > 2
+            )
+        ):
+            continue
+        try:
+            await locator.check()
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            filled.append({"index": -1 - index, "label": label})
+        except PlaywrightError:
+            continue
+    return filled
 
 
 def _basic_profile_answer(field: dict, profile: dict) -> str | None:
@@ -374,6 +461,9 @@ async def fill_safe(
         logger.info("Uploaded resume into the application resume/CV field.")
 
     deterministic_filled = []
+    radio_filled = await _fill_verified_radio_answers(page, profile)
+    await accept_terms_checkboxes(page)
+    deterministic_filled.extend(radio_filled)
     for field in fields:
         if field.get("kind") == "resume_upload":
             continue

@@ -1,9 +1,14 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from backend.browser.fill import _format_phone, FIELD_SELECTOR, _select_option_match
+from backend.browser.fill import (
+    _format_phone,
+    FIELD_SELECTOR,
+    _select_option_match,
+    _fill_verified_radio_answers,
+)
 
 from playwright.async_api import async_playwright
 
@@ -16,6 +21,8 @@ from backend.services.field_mapper import (
     validate_suggestions,
 )
 from backend.browser.fill import upload_resume
+from backend.browser.fill import fill_safe
+from backend.browser.form_inspector import inspect
 
 
 class LLMFieldMappingValidationTests(unittest.TestCase):
@@ -255,6 +262,30 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertEqual(answers, {0: "jordan@example.com"})
 
 
+class VoluntaryRadioFillTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fills_paypal_disability_no_radio(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<fieldset>
+                    <legend>Voluntary Self-Identification of Disability</legend>
+                    <label><input type="radio" name="disability" value="Dont_Wish">I DON'T WISH TO ANSWER (India)</label>
+                    <label><input type="radio" name="disability" value="No_India">NO. I DON'T HAVE A DISABILITY (India)</label>
+                    <label><input type="radio" name="disability" value="Yes_India">YES, I HAVE A DISABILITY (India)</label>
+                   </fieldset>"""
+            )
+
+            filled = await _fill_verified_radio_answers(
+                page,
+                {"disability": "No"},
+            )
+
+            self.assertTrue(filled)
+            self.assertTrue(await page.locator('input[value="No_India"]').is_checked())
+            await browser.close()
+
+
 class RegionOptionMatchingTests(unittest.TestCase):
     def test_matches_state_region_aliases(self):
         options = [
@@ -276,6 +307,92 @@ class RegionOptionMatchingTests(unittest.TestCase):
 
 
 class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fills_generic_application_form_and_uploads_resume(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.7 quest test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<label>Upload Resume
+                           <input type="file" name="_systemfield_resume">
+                       </label>
+                       <label>First Name*<input id="firstName" required></label>
+                       <label>Last Name*<input id="lastName" required></label>
+                       <label>Email*<input id="email" type="email" required></label>
+                       <label>Phone number*<input id="phoneNumber" type="tel" required></label>
+                       <label>Country*<select id="country" required>
+                           <option value="">Please select</option>
+                           <option value="IN">India</option>
+                       </select></label>
+                       <label>Gender*<select id="genderInd" required>
+                           <option value="">Please Select</option>
+                           <option value="female">Female</option>
+                           <option value="male">Male</option>
+                       </select></label>
+                       <label><input id="DisclaimerText" type="checkbox" required>
+                           I agree to the applicant privacy notice
+                       </label>"""
+                )
+
+                fields = await inspect(page)
+                profile = {
+                    "first_name": "Asha",
+                    "last_name": "Sharma",
+                    "full_name": "Asha Sharma",
+                    "email": "asha@example.com",
+                    "phone": "+91 9876543210",
+                    "country": "India",
+                }
+
+                with (
+                    patch(
+                        "backend.browser.fill.map_fields_with_page_vision",
+                        new=AsyncMock(return_value={}),
+                    ),
+                    patch(
+                        "backend.browser.fill.map_fields_with_local_llm",
+                        new=AsyncMock(return_value={}),
+                    ),
+                ):
+                    filled = await fill_safe(
+                        page,
+                        fields,
+                        "Asha Sharma",
+                        profile,
+                        resume_path=str(resume_path),
+                    )
+
+                self.assertEqual(
+                    await page.locator("#firstName").input_value(),
+                    "Asha",
+                )
+                self.assertEqual(
+                    await page.locator("#lastName").input_value(),
+                    "Sharma",
+                )
+                self.assertEqual(
+                    await page.locator("#email").input_value(),
+                    "asha@example.com",
+                )
+                self.assertEqual(
+                    await page.locator("#country").input_value(),
+                    "IN",
+                )
+                self.assertEqual(
+                    await page.locator('input[type="file"]').evaluate(
+                        "element => element.files.length"
+                    ),
+                    1,
+                )
+                self.assertFalse(await page.locator("#DisclaimerText").is_checked())
+                self.assertTrue(any(item["label"] == "First Name*" for item in filled))
+                await browser.close()
+
     async def test_uploads_to_ashby_system_resume_input(self):
         from pathlib import Path
         import tempfile

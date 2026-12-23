@@ -208,6 +208,60 @@ def _profile_key(label: str) -> str:
 def supporting_profile(text: str) -> dict:
     """Extract labeled fields and table-like key/value rows from supporting DOCX text."""
     parsed = {}
+
+    dob_match = re.search(
+        r"(?is)"
+        r"(?:q\d+[.\)]\s*)?"
+        r"(?:what\s+is\s+(?:your\s+)?)?"
+        r"(?:date\s+of\s+birth|dob|birth\s*date)"
+        r"(?:[^?\n]*\?)?"
+        r"(?:\s*(?:[:|=-])?\s*(?:dd\s*/\s*mm\s*/\s*yyyy)?\s*)?"
+        r"(?:\n\s*A[.:\s]+)?"
+        r"(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}-\d{1,2})",
+        text,
+    )
+    if dob_match:
+        parsed["date_of_birth"] = dob_match.group(1).strip()
+
+    password_match = re.search(
+        r"(?im)^"
+        r"\s*(?:q\d+[\.\)]\s*)?"
+        r"(?:portal|job\s*(?:portal|application)?|account|login|candidate)?"
+        r"\s*(?:password|passwd|passcode)"
+        r"\s*(?:[:=\-|]|\bis\b)"
+        r"\s*(.+?)\s*$",
+        text,
+    )
+    if password_match:
+        password_value = password_match.group(1).strip().strip("|")
+        if (
+            password_value
+            and len(password_value) <= 1024
+            and not re.search(
+                r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
+                password_value,
+                re.I,
+            )
+        ):
+            parsed["portal_password"] = password_value
+
+    qa_password_match = re.search(
+        r"(?is)"
+        r"(?:q\d+[\.\)]\s*)?"
+        r"(?:what\s+is\s+(?:the\s+)?)?"
+        r"(?:portal|job\s*(?:portal|application)?|account|login|candidate)?"
+        r"\s*(?:password|passwd)\s*\?"
+        r"\s*(?:a\.\s*)?([^\n\r]+)",
+        text,
+    )
+    if qa_password_match and "portal_password" not in parsed:
+        password_value = qa_password_match.group(1).strip()
+        if password_value and not re.search(
+            r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
+            password_value,
+            re.I,
+        ):
+            parsed["portal_password"] = password_value
     qa_matches = re.finditer(
         r"(?im)^Q\d+\.\s*(.+?)\s*\nA\.\s*(.+?)\s*(?=\nQ\d+\.\s*|\Z)",
         text,
@@ -261,6 +315,21 @@ def supporting_profile(text: str) -> dict:
         "state": "state",
         "region": "region",
         "province": "province",
+        "what_is_your_gender": "gender",
+        "what_is_your_disability": "disability",
+        "do_you_have_a_disability": "disability",
+        "what_is_your_veteran_status": "veteran_status",
+        "what_is_your_race_ethnicity": "race_ethnicity",
+        "how_did_you_hear_about_this_job": "how_did_you_hear",
+        "have_you_previously_worked_for_this_company_or_its_group": "previous_employee",
+        "what_is_your_nationality": "country",
+        "what_is_your_date_of_birth_dd_mm_yyyy": "date_of_birth",
+        "date_of_birth": "date_of_birth",
+        "dob": "date_of_birth",
+        "portal_password": "portal_password",
+        "account_password": "portal_password",
+        "login_password": "portal_password",
+        "password": "portal_password",
     }
     normalized = {}
     for key, value in parsed.items():
@@ -316,4 +385,46 @@ def supporting_profile(text: str) -> dict:
         parsed["state"] = region
         parsed["region"] = region
         parsed["province"] = region
+    alias_answers = {
+        "gender": parsed.get("what_is_your_gender") or parsed.get("gender"),
+        "disability": parsed.get("what_is_your_disability") or parsed.get("disability"),
+        "veteran_status": parsed.get("what_is_your_veteran_status") or parsed.get("veteran_status"),
+        "race_ethnicity": parsed.get("what_is_your_race_ethnicity") or parsed.get("race_ethnicity"),
+        "how_did_you_hear": parsed.get("how_did_you_hear_about_this_job") or parsed.get("how_did_you_hear"),
+        "previous_employee": parsed.get("have_you_previously_worked_for_this_company_or_its_group") or parsed.get("previous_employee"),
+        "country": parsed.get("what_is_your_nationality") or parsed.get("country"),
+    }
+    parsed.update({
+        key: value
+        for key, value in alias_answers.items()
+        if value not in (None, "")
+    })
     return parsed
+
+
+def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
+    if isinstance(profile_data, str):
+        try:
+            import json
+            profile_data = json.loads(profile_data)
+        except Exception:
+            profile_data = {}
+    for key in ("portal_password", "account_password", "login_password", "password"):
+        value = str((profile_data or {}).get(key) or "").strip()
+        if value and not re.search(
+            r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
+            value,
+            re.I,
+        ):
+            return value
+
+    parsed = supporting_profile(text)
+    for key in ("portal_password", "account_password", "login_password", "password"):
+        value = str(parsed.get(key) or "").strip()
+        if value and not re.search(
+            r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
+            value,
+            re.I,
+        ):
+            return value
+    return None

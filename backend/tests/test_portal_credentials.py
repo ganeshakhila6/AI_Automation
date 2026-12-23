@@ -23,4 +23,4 @@ class PortalCredentialTests(unittest.TestCase):
         self.assertEqual(decrypt_password(encrypted), "Akhila@123")
 
     def test_default_password_uses_first_name(self):
-        self.assertEqual(default_password("Akhila"), "Akhila@123")
+        self.assertEqual(default_password("Akhila"), "Akhila@2026Secure")

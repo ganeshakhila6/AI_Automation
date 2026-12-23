@@ -39,20 +39,6 @@ SENSITIVE_FIELD_TERMS = (
     "ssn",
     "passport",
     "national id",
-    "date of birth",
-    "birth date",
-    "gender",
-    "race",
-    "ethnicity",
-    "disability",
-    "veteran",
-    "military",
-    "citizenship",
-    "visa",
-    "sponsorship",
-    "work authorization",
-    "authorized to work",
-    "right to work",
     "equal opportunity",
     "eeo",
     "self identify",
@@ -113,6 +99,21 @@ def _field_is_excluded(field: dict) -> bool:
 
 def _direct_profile_value(field: dict, profile: dict) -> str | None:
     description = _field_description(field)
+    voluntary_aliases = (
+        (r"\bgender\b", ("gender", "sex")),
+        (r"\bdisability\b", ("disability",)),
+        (r"\bveteran\b", ("veteran_status", "veteran")),
+        (r"\brace\b|\bethnicity\b", ("race_ethnicity", "race", "ethnicity")),
+        (r"\bprevious employee\b|\bformer employee\b|\bsubsidiaries\b", ("previous_employee", "previously_worked_for_paypal")),
+        (r"\bhow did you hear\b|\bsource\b", ("how_did_you_hear", "source")),
+        (r"\bcountry\b", ("country", "nationality")),
+    )
+    for pattern, keys in voluntary_aliases:
+        if re.search(pattern, description, re.I):
+            for key in keys:
+                value = profile.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
     if re.search(r"\b(?:state|province|region|county|administrative division)\b", description):
         value = (
             profile.get("state")
