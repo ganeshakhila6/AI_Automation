@@ -2085,187 +2085,148 @@ async def _run_application(aid:str):
         try:
             filled = []
             llm_message = ""
-            previous_state = ""
-            no_progress_checks = 0
             verification_link_open_attempted = False
 
-            for _ in range(30):
-                if page.is_closed():
-                    await mark_page_closed("application workflow")
-                    return
+            # Process this application page once; repeated passes reopened portal UI.
+            if page.is_closed():
+                await mark_page_closed("application workflow")
+                return
 
+            live_page = await select_live_application_page(page)
+            if live_page is not page:
+                page = live_page
+                await page.bring_to_front()
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Following application redirect",
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+
+            await wait_for_manual_cookie_consent(page)
+            await dismiss_optional_save_progress_modal(page)
+            await accept_data_privacy_agreement(page)
+            if await has_authentication_gate(page):
+                registration_password = (
+                    extract_portal_password(resume_profile, candidate_source_text)
+                    or default_password(str(resume_profile.get("first_name") or ""))
+                )
+                email_filled, password_filled, _ = await fill_generic_registration_fields(
+                    page,
+                    str(resume_profile.get("email") or "").strip(),
+                    registration_password,
+                    str(resume_profile.get("full_name") or "").strip(),
+                    str(resume_profile.get("date_of_birth") or "").strip(),
+                )
+                if not verification_link_open_attempted:
+                    try:
+                        verification_text = await page.locator("body").inner_text(
+                            timeout=1500
+                        )
+                    except PlaywrightError:
+                        verification_text = ""
+                    if re.search(
+                        r"an email has been sent|verify your account|verification email",
+                        verification_text,
+                        re.I,
+                    ):
+                        verification_link_open_attempted = True
+                        verification_url, verification_message = (
+                            await wait_for_candidate_verification_link(page)
+                        )
+                        if verification_url:
+                            await page.goto(
+                                verification_url,
+                                wait_until="domcontentloaded",
+                                timeout=30000,
+                            )
+                            await page.wait_for_timeout(1500)
+                        elif verification_message:
+                            await db.applications.update_one(
+                                {"application_id": aid},
+                                {"$set": {
+                                    "application_status": "Awaiting email verification",
+                                    "error_details": verification_message,
+                                    "updated_at": datetime.now(timezone.utc),
+                                }},
+                            )
+                if email_filled or password_filled:
+                    submitted_registration = await submit_registration_form(page)
+                    await db.applications.update_one(
+                        {"application_id": aid},
+                        {"$set": {
+                            "application_status": (
+                                "Completing account registration"
+                                if submitted_registration
+                                else "Completing login automatically"
+                            ),
+                            "error_details": (
+                                "The Create Account or Sign In form was found and "
+                                "its visible credential fields were filled automatically."
+                                + (
+                                    " The registration form was submitted."
+                                    if submitted_registration
+                                    else ""
+                                )
+                            ),
+                            "updated_at": datetime.now(timezone.utc),
+                        }},
+                    )
+                    await page.wait_for_timeout(750)
+
+            resume_uploaded = await upload_resume(
+                page,
+                resume_path=str(resume_path),
+                resume_bytes=resume_bytes,
+                resume_filename=resume_filename,
+            )
+            if resume_uploaded:
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Uploading resume",
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                await page.wait_for_timeout(1500)
+
+            live_action_taken = await handle_live_page_actions(page)
+            if live_action_taken:
+                await page.wait_for_timeout(1500)
                 live_page = await select_live_application_page(page)
                 if live_page is not page:
                     page = live_page
                     await page.bring_to_front()
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Following application redirect",
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
-                    )
 
-                await wait_for_manual_cookie_consent(page)
-                await dismiss_optional_save_progress_modal(page)
-                await accept_data_privacy_agreement(page)
-
-                progress = False
-
-                if await has_authentication_gate(page):
-                    registration_password = (
-                        extract_portal_password(resume_profile, candidate_source_text)
-                        or default_password(str(resume_profile.get("first_name") or ""))
-                    )
-                    email_filled, password_filled, _ = await fill_generic_registration_fields(
-                        page,
-                        str(resume_profile.get("email") or "").strip(),
-                        registration_password,
-                        str(resume_profile.get("full_name") or "").strip(),
-                        str(resume_profile.get("date_of_birth") or "").strip(),
-                    )
-                    if not verification_link_open_attempted:
-                        try:
-                            verification_text = await page.locator("body").inner_text(
-                                timeout=1500
-                            )
-                        except PlaywrightError:
-                            verification_text = ""
-                        if re.search(
-                            r"an email has been sent|verify your account|verification email",
-                            verification_text,
-                            re.I,
-                        ):
-                            verification_link_open_attempted = True
-                            verification_url, verification_message = (
-                                await wait_for_candidate_verification_link(page)
-                            )
-                            if verification_url:
-                                await page.goto(
-                                    verification_url,
-                                    wait_until="domcontentloaded",
-                                    timeout=30000,
-                                )
-                                await page.wait_for_timeout(1500)
-                            elif verification_message:
-                                await db.applications.update_one(
-                                    {"application_id": aid},
-                                    {"$set": {
-                                        "application_status": "Awaiting email verification",
-                                        "error_details": verification_message,
-                                        "updated_at": datetime.now(timezone.utc),
-                                    }},
-                                )
-                    if email_filled or password_filled:
-                        progress = True
-                        submitted_registration = await submit_registration_form(page)
-                        await db.applications.update_one(
-                            {"application_id": aid},
-                            {"$set": {
-                                "application_status": (
-                                    "Completing account registration"
-                                    if submitted_registration
-                                    else "Completing login automatically"
-                                ),
-                                "error_details": (
-                                    "The Create Account or Sign In form was found and "
-                                    "its visible credential fields were filled automatically."
-                                    + (
-                                        " The registration form was submitted."
-                                        if submitted_registration
-                                        else ""
-                                    )
-                                ),
-                                "updated_at": datetime.now(timezone.utc),
-                            }},
-                        )
-                        await page.wait_for_timeout(750)
-
-                resume_uploaded = await upload_resume(
+            fields = await wait_for_application_fields(page, timeout_ms=2500)
+            if has_application_fields(fields):
+                page_filled = await fill_safe(
                     page,
+                    fields,
+                    candidate_source_text,
+                    resume_profile,
                     resume_path=str(resume_path),
                     resume_bytes=resume_bytes,
                     resume_filename=resume_filename,
                 )
-                if resume_uploaded:
-                    progress = True
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Uploading resume",
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
-                    )
-                    await page.wait_for_timeout(1500)
+                if page_filled:
+                    filled.extend(page_filled)
 
-                live_action_taken = await handle_live_page_actions(page)
-                if live_action_taken:
-                    progress = True
+                advanced = await advance_if_page_valid(page)
+                if advanced:
+                    advanced_pages += 1
                     await page.wait_for_timeout(1500)
-                    live_page = await select_live_application_page(page)
-                    if live_page is not page:
-                        page = live_page
-                        await page.bring_to_front()
-
-                fields = await wait_for_application_fields(page, timeout_ms=2500)
-                if has_application_fields(fields):
-                    page_filled = await fill_safe(
+            else:
+                opened_page = await open_application_page(page)
+                if opened_page is not None:
+                    page = opened_page
+                    fields = await wait_for_application_fields(
                         page,
-                        fields,
-                        candidate_source_text,
-                        resume_profile,
-                        resume_path=str(resume_path),
-                        resume_bytes=resume_bytes,
-                        resume_filename=resume_filename,
+                        timeout_ms=4000,
                     )
-                    if page_filled:
-                        progress = True
-                        filled.extend(page_filled)
 
-                    advanced = await advance_if_page_valid(page)
-                    if advanced:
-                        progress = True
-                        advanced_pages += 1
-                        await page.wait_for_timeout(1500)
-                else:
-                    opened_page = await open_application_page(page)
-                    if opened_page is not None:
-                        page = opened_page
-                        fields = await wait_for_application_fields(
-                            page,
-                            timeout_ms=4000,
-                        )
 
-                try:
-                    current_fields = await inspect(page)
-                except PlaywrightError:
-                    current_fields = fields
-                state_parts = [
-                    page.url,
-                    "|".join(
-                        sorted(
-                            f"{field.get('index')}:{field.get('label')}:{field.get('type')}"
-                            for field in current_fields
-                            if field.get("visible", True)
-                        )
-                    ),
-                ]
-                current_state = "\n".join(state_parts)
-                if current_state != previous_state:
-                    progress = True
-                    previous_state = current_state
-                else:
-                    no_progress_checks += 1
-
-                if progress:
-                    no_progress_checks = 0
-                    continue
-
-                no_progress_checks += 1
-                if no_progress_checks >= 2:
-                    break
-                if not has_application_fields(fields):
-                    break
         except LLMError as error:
             filled = []
             llm_message = f" OpenAI unavailable: {error}"
