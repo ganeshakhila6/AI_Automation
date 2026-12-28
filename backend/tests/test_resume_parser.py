@@ -73,6 +73,13 @@ class ResumeProfileExtractionTests(unittest.TestCase):
             ),
             "Secure@2026",
         )
+        self.assertEqual(
+            extract_portal_password(
+                {},
+                "Additional portal information\nPassword - Joshua@2026Secure",
+            ),
+            "Joshua@2026Secure",
+        )
 
     def test_extracts_wavelyt_date_of_birth(self):
         supporting = supporting_profile(

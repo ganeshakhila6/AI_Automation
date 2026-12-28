@@ -45,15 +45,6 @@ if errorlevel 1 (
     echo Redis-compatible service is already accepting connections on port 6379.
 )
 
-echo Starting Ollama, if installed...
-where ollama >nul 2>&1
-if not errorlevel 1 (
-    tasklist /FI "IMAGENAME eq ollama.exe" | find /I "ollama.exe" >nul
-    if errorlevel 1 start "Ollama" cmd /k ollama serve
-) else (
-    echo Ollama was not found on PATH. Start Ollama manually.
-)
-
 echo Starting backend on http://127.0.0.1:8001...
 curl.exe --fail --silent --max-time 3 http://127.0.0.1:8001/api/health >nul 2>&1
 if errorlevel 1 (
@@ -86,7 +77,7 @@ curl.exe --fail --silent --show-error --max-time 10 http://127.0.0.1:8001/api/he
 start "" "http://127.0.0.1:5173"
 
 echo.
-echo Services started. Keep the Redis, Ollama, backend, and frontend terminals open.
+echo Services started. Keep the Redis, backend, and frontend terminals open.
 echo Ensure PostgreSQL is running before using the app.
 echo Backend:  http://127.0.0.1:8001/docs
 echo Frontend: http://127.0.0.1:5173

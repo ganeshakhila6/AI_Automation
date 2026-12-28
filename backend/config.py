@@ -46,14 +46,12 @@ class Settings(BaseSettings):
     bootstrap_super_admin_email: str = ""
     bootstrap_super_admin_password: str = ""
     openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    openai_vision_model: str = "gpt-4o-mini"
+    openai_timeout_seconds: int = 60
     redis_url: str = "redis://localhost:6379/0"
     credentials_encryption_key: str = ""
     allowed_domains: str = ""
-    ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen2.5:3b"
-    ollama_vision_model: str = ""
-    ollama_timeout_seconds: int = 45
-    ollama_num_ctx: int = 32768
     playwright_headless: bool = False
     @property
     def domain_allowlist(self): return {x.strip().lower() for x in self.allowed_domains.split(",") if x.strip()}

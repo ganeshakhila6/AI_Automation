@@ -417,6 +417,21 @@ def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
             re.I,
         ):
             return value
+    direct_password = re.search(
+        r"(?im)^"
+        r"\s*(?:portal\s*password|job\s*portal\s*password|account\s*password|"
+        r"login\s*password|candidate\s*password|password)\s*"
+        r"(?:[:=\-|]\s*|\bis\s+)([^\r\n]+)$",
+        text,
+    )
+    if direct_password:
+        value = direct_password.group(1).strip().strip("| ")
+        if value and not re.search(
+            r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
+            value,
+            re.I,
+        ):
+            return value
 
     parsed = supporting_profile(text)
     for key in ("portal_password", "account_password", "login_password", "password"):

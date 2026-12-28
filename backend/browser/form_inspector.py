@@ -10,8 +10,9 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from backend.utils.url_validation import validate_job_url
 from backend.services.field_mapper import (
-    LocalLLMError,
+    LLMError,
     find_page_actions_with_vision,
+    find_live_page_actions,
 )
 
 NON_APPLICATION_FIELD = re.compile(
@@ -345,33 +346,39 @@ async def fill_login_email(page: Page, email: str) -> bool:
     deadline = time.monotonic() + 5
     while not page.is_closed():
         try:
-            inputs = page.locator("input")
-            for index in range(await inputs.count()):
-                locator = inputs.nth(index)
-                if not await locator.is_visible() or not await locator.is_enabled():
+            for frame in list(page.frames):
+                if frame.is_detached():
                     continue
-                attributes = " ".join(
-                    filter(
-                        None,
-                        [
-                            await locator.get_attribute("name"),
-                            await locator.get_attribute("id"),
-                            await locator.get_attribute("placeholder"),
-                            await locator.get_attribute("aria-label"),
-                            await locator.get_attribute("autocomplete"),
-                            await locator.evaluate(
-                                "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
-                            ),
-                        ],
+                inputs = frame.locator("input")
+                for index in range(await inputs.count()):
+                    locator = inputs.nth(index)
+                    if not await locator.is_visible() or not await locator.is_enabled():
+                        continue
+                    attributes = " ".join(
+                        filter(
+                            None,
+                            [
+                                await locator.get_attribute("name"),
+                                await locator.get_attribute("id"),
+                                await locator.get_attribute("placeholder"),
+                                await locator.get_attribute("aria-label"),
+                                await locator.get_attribute("autocomplete"),
+                                await locator.get_attribute("data-automation-id"),
+                                await locator.evaluate(
+                                    "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
+                                ),
+                            ],
+                        )
                     )
-                )
-                input_type = (await locator.get_attribute("type") or "").casefold()
-                if input_type != "email" and not AUTHENTICATION_FIELD.search(attributes):
-                    continue
-                if (await locator.input_value()).strip():
-                    return False
-                await locator.fill(email)
-                return True
+                    input_type = (await locator.get_attribute("type") or "").casefold()
+                    if input_type != "email" and not AUTHENTICATION_FIELD.search(attributes):
+                        continue
+                    if (await locator.input_value()).strip():
+                        return False
+                    await locator.fill(email)
+                    await locator.dispatch_event("input")
+                    await locator.dispatch_event("change")
+                    return True
         except PlaywrightError as error:
             if page.is_closed() and _is_page_closed_error(error):
                 return False
@@ -384,6 +391,29 @@ async def fill_login_email(page: Page, email: str) -> bool:
     return False
 
 
+async def fill_registration_password_fields(page: Page, password: str) -> bool:
+    if page.is_closed() or not password:
+        return False
+    filled = False
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            inputs = frame.locator('input[type="password"]:visible')
+            for index in range(await inputs.count()):
+                locator = inputs.nth(index)
+                if (await locator.input_value()).strip():
+                    continue
+                await locator.fill(password)
+                await locator.dispatch_event("input")
+                await locator.dispatch_event("change")
+                if (await locator.input_value()).strip() == password:
+                    filled = True
+        except PlaywrightError:
+            continue
+    return filled
+
+
 async def fill_portal_credentials(
     page: Page,
     email: str,
@@ -393,22 +423,23 @@ async def fill_portal_credentials(
         return False, False
     filled_email = await fill_login_email(page, email)
     filled_password = False
-    password_inputs = page.locator(
-        'input[type="password"]:visible'
-    )
-    count = await password_inputs.count()
-    password_indexes = list(range(count))
-    for index in password_indexes:
-        locator = password_inputs.nth(index)
-        try:
-            if (await locator.input_value()).strip():
-                continue
-            await locator.fill(password)
-            await locator.dispatch_event("input")
-            await locator.dispatch_event("change")
-            filled_password = True
-        except PlaywrightError:
+    for frame in list(page.frames):
+        if frame.is_detached():
             continue
+        password_inputs = frame.locator('input[type="password"]:visible')
+        count = await password_inputs.count()
+        for index in range(count):
+            locator = password_inputs.nth(index)
+            try:
+                if (await locator.input_value()).strip():
+                    continue
+                await locator.fill(password)
+                await locator.dispatch_event("input")
+                await locator.dispatch_event("change")
+                actual = (await locator.input_value()).strip()
+                filled_password = filled_password or actual == password
+            except PlaywrightError:
+                continue
 
     return filled_email, filled_password
 
@@ -484,51 +515,58 @@ async def fill_generic_registration_fields(
     filled_name = False
     filled_password = False
 
-    script = """(fullName) => {
-      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-      const inputs = [...document.querySelectorAll(
-        'input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea'
-      )].filter(visible);
-      const text = el => [
-        el.name, el.id, el.placeholder, el.getAttribute('aria-label'), el.autocomplete,
-        [...(el.labels || [])].map(label => label.innerText).join(' ')
-      ].filter(Boolean).join(' ').toLowerCase();
-      return inputs.map((el, index) => ({
-        index,
-        type: (el.type || '').toLowerCase(),
-        attrs: text(el)
-      }));
-    }"""
-    try:
-        observations = await page.evaluate(script, full_name)
-    except PlaywrightError:
-        observations = []
-
-    inputs = page.locator(
-        'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):visible, textarea:visible'
-    )
-    for item in observations:
-        index = item["index"]
-        locator = inputs.nth(index)
-        try:
-            if (await locator.input_value()).strip():
-                continue
-            attrs = item["attrs"]
-            input_type = item["type"]
-            if input_type == "password":
-                await locator.fill(password)
-                await locator.dispatch_event("input")
-                await locator.dispatch_event("change")
-                filled_password = True
-            elif (
-                input_type in {"text", "email"}
-                and re.search(r"(?:full|first|given|name)", attrs, re.I)
-                and full_name
-            ):
-                await locator.fill(full_name)
-                filled_name = True
-        except PlaywrightError:
+    for frame in list(page.frames):
+        if frame.is_detached():
             continue
+        script = """(fullName) => {
+          const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+          const inputs = [...document.querySelectorAll(
+            'input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea'
+          )].filter(visible);
+          const text = el => [
+            el.name, el.id, el.placeholder, el.getAttribute('aria-label'), el.autocomplete,
+            el.getAttribute('data-automation-id') || '',
+            [...(el.labels || [])].map(label => label.innerText).join(' ')
+          ].filter(Boolean).join(' ').toLowerCase();
+          return inputs.map((el, index) => ({
+            index,
+            type: (el.type || '').toLowerCase(),
+            attrs: text(el)
+          }));
+        }"""
+        try:
+            observations = await frame.evaluate(script, full_name)
+        except PlaywrightError:
+            observations = []
+
+        inputs = frame.locator(
+            'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):visible, textarea:visible'
+        )
+        for item in observations:
+            index = item["index"]
+            locator = inputs.nth(index)
+            try:
+                if (await locator.input_value()).strip():
+                    continue
+                attrs = item["attrs"]
+                input_type = item["type"]
+                if input_type == "password":
+                    await locator.fill(password)
+                    await locator.dispatch_event("input")
+                    await locator.dispatch_event("change")
+                    actual = (await locator.input_value()).strip()
+                    if actual == password:
+                        filled_password = True
+                elif (
+                    input_type in {"text", "email"}
+                    and re.search(r"(?:full|first|given|name)", attrs, re.I)
+                    and full_name
+                ):
+                    await locator.fill(full_name)
+                    if (await locator.input_value()).strip() == full_name:
+                        filled_name = True
+            except PlaywrightError:
+                continue
 
     if date_of_birth:
         day_month_year = re.match(
@@ -623,6 +661,75 @@ async def click_account_creation_action(page: Page) -> bool:
                 return True
             except PlaywrightError:
                 continue
+    return False
+
+
+async def submit_registration_form(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        email = frame.locator(
+            '[data-automation-id="email"], input[type="email"], input[autocomplete="email"]'
+        )
+        password = frame.locator(
+            '[data-automation-id="password"], input[type="password"]:not([id*="verify" i]):not([name*="verify" i])'
+        )
+        verify = frame.locator(
+            '[data-automation-id="verifyPassword"], '
+            'input[type="password"][id*="verify" i], '
+            'input[type="password"][name*="verify" i], '
+            'input[type="password"][name*="confirm" i]'
+        )
+        try:
+            email_count = await email.count()
+            password_count = await password.count()
+            verify_count = await verify.count()
+            if email_count and password_count and (
+                verify_count or password_count >= 2
+            ):
+                email_value = (await email.first.input_value()).strip()
+                password_value = (
+                    await password.first.input_value()
+                ).strip()
+                verify_value = (
+                    await verify.first.input_value()
+                ).strip() if verify_count else ""
+                if (
+                    not email_value
+                    or not password_value
+                    or (
+                        verify_count
+                        and verify_value != password_value
+                    )
+                ):
+                    continue
+
+            submit = frame.locator(
+                '[data-automation-id="createAccountSubmitButton"], '
+                'button:has-text("Create Account")'
+            )
+            if await submit.count():
+                button = submit.first
+                if await button.is_visible() and await button.is_enabled():
+                    overlay = frame.locator(
+                        '[data-automation-id="click_filter"][aria-label="Create Account"]'
+                    )
+                    if await overlay.count():
+                        try:
+                            await overlay.first.click(timeout=10000)
+                        except PlaywrightError:
+                            await button.evaluate("element => element.click()")
+                    else:
+                        try:
+                            await button.click(timeout=10000)
+                        except PlaywrightError:
+                            await button.evaluate("element => element.click()")
+                    await page.wait_for_timeout(1500)
+                    return True
+        except PlaywrightError:
+            continue
     return False
 
 
@@ -967,7 +1074,106 @@ async def wait_for_authentication_or_application_fields(
     return False, fields
 
 
+async def handle_live_page_actions(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    try:
+        screenshot = await page.screenshot(full_page=True)
+        visible_text = await page.locator("body").inner_text(timeout=1500)
+        actions = await asyncio.wait_for(
+            find_live_page_actions(screenshot, page.url, visible_text),
+            timeout=PAGE_ACTION_VISION_TIMEOUT_SECONDS,
+        )
+    except (LLMError, asyncio.TimeoutError, PlaywrightError):
+        return False
+
+    progress = False
+    final_control_pattern = re.compile(
+        r"\b(?:submit|send application|apply now|confirm and submit|finish)\b",
+        re.I,
+    )
+    for action in actions:
+        action_name = action["action"]
+        label = action["label"]
+        if action_name not in {
+            "open_application",
+            "click_safe",
+            "login",
+            "accept_cookies",
+            "close_modal",
+            "upload_resume",
+        }:
+            continue
+        if final_control_pattern.search(label):
+            continue
+        try:
+            locator = None
+            for frame in list(page.frames):
+                if frame.is_detached():
+                    continue
+                candidate = frame.get_by_role(
+                    "button",
+                    name=re.compile(re.escape(label), re.I),
+                ).first
+                if await candidate.count() == 0:
+                    candidate = frame.get_by_role(
+                        "link",
+                        name=re.compile(re.escape(label), re.I),
+                    ).first
+                if await candidate.count() == 0:
+                    candidate = frame.get_by_text(label, exact=False).first
+                if await candidate.count() and await candidate.is_visible():
+                    locator = candidate
+                    break
+            if locator is None:
+                continue
+            if not await locator.is_visible():
+                continue
+            is_submit = await locator.evaluate(
+                """element => {
+                    const control = element.closest(
+                        'button,input,[role="button"],a'
+                    ) || element;
+                    return !!control.closest('form') && (
+                        control.matches('button[type="submit"],input[type="submit"]')
+                        || control.type === 'submit'
+                    );
+                }"""
+            )
+            if is_submit and action_name not in {"login", "upload_resume"}:
+                continue
+            await locator.click(timeout=5000)
+            await page.wait_for_timeout(1000)
+            progress = True
+        except PlaywrightError:
+            continue
+    return progress
+
+
 async def open_application_form(page: Page) -> Page:
+    async def find_live_application_page(current_page: Page) -> Page:
+        try:
+            candidates = list(current_page.context.pages)
+        except Exception:
+            candidates = [current_page]
+        candidates = [candidate for candidate in reversed(candidates) if not candidate.is_closed()]
+        for candidate in candidates:
+            try:
+                candidate_fields = await inspect(candidate)
+                if has_application_fields(candidate_fields):
+                    return candidate
+            except PlaywrightError:
+                continue
+        for candidate in candidates:
+            if candidate is not current_page:
+                try:
+                    if await has_authentication_gate(candidate):
+                        return candidate
+                except PlaywrightError:
+                    continue
+        return current_page
+
+    page = await find_live_application_page(page)
     try:
         for _ in range(2):
             body_text = (await page.locator("body").inner_text(timeout=1500)).strip()
@@ -1011,7 +1217,7 @@ async def open_application_form(page: Page) -> Page:
                 find_vision_actions(),
                 timeout=PAGE_ACTION_VISION_TIMEOUT_SECONDS,
             )
-    except (LocalLLMError, asyncio.TimeoutError):
+    except (LLMError, asyncio.TimeoutError):
         actions = []
 
     for action in actions:
@@ -1127,7 +1333,11 @@ async def open_application_form(page: Page) -> Page:
         if page.is_closed():
             return page
         try:
-            if has_application_fields(await inspect(page)):
+            live_page = await find_live_application_page(page)
+            if live_page is not page:
+                page = live_page
+            live_fields = await inspect(page)
+            if has_application_fields(live_fields):
                 return page
             action = await page.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
         except PlaywrightError as error:
@@ -1163,32 +1373,19 @@ async def open_application_form(page: Page) -> Page:
             try:
                 popup = await popup_task
                 await popup.wait_for_load_state("domcontentloaded", timeout=30000)
-                return popup
+                popup_fields = await wait_for_application_fields(popup, timeout_ms=5000)
+                if has_application_fields(popup_fields):
+                    return popup
+                return await find_live_application_page(popup)
             except PlaywrightTimeoutError:
                 pass
             try:
                 await page.wait_for_load_state("domcontentloaded", timeout=10000)
             except PlaywrightError:
                 pass
-            if await page.evaluate("location.hostname.endsWith('myworkdayjobs.com')"):
-                try:
-                    await page.wait_for_function(
-                        """() => {
-                            const text = document.body?.innerText || '';
-                            return location.pathname.includes('/applyManually')
-                                || /Create Account|Apply Manually/i.test(text)
-                                || [...document.querySelectorAll(
-                                    'input:not([type=hidden]), [data-automation-id]'
-                                )].some(el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length));
-                        }""",
-                        timeout=15000,
-                    )
-                except PlaywrightError:
-                    pass
-            else:
-                fields = await wait_for_application_fields(page, timeout_ms=3000)
-                if has_application_fields(fields):
-                    return page
+            fields = await wait_for_application_fields(page, timeout_ms=3000)
+            if has_application_fields(fields) or await has_authentication_gate(page):
+                return page
             await page.wait_for_timeout(300)
         except PlaywrightError:
             continue

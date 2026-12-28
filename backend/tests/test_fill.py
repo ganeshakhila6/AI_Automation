@@ -8,6 +8,7 @@ from backend.browser.fill import (
     FIELD_SELECTOR,
     _select_option_match,
     _fill_verified_radio_answers,
+    advance_if_page_valid,
 )
 
 from playwright.async_api import async_playwright
@@ -15,9 +16,8 @@ from playwright.async_api import async_playwright
 from backend.services.field_mapper import (
     _direct_profile_value,
     _field_is_excluded,
-    _is_local_endpoint,
     _normalize_model_suggestions,
-    map_fields_with_local_llm,
+    map_fields_with_llm,
     validate_suggestions,
 )
 from backend.browser.fill import upload_resume
@@ -90,12 +90,6 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         )
         self.assertEqual(answers, {})
 
-    def test_accepts_only_local_llm_endpoints(self):
-        self.assertTrue(_is_local_endpoint("http://127.0.0.1:11434"))
-        self.assertFalse(_is_local_endpoint("http://localhost:11434"))
-        self.assertFalse(_is_local_endpoint("https://api.example.com"))
-        self.assertFalse(_is_local_endpoint("http://192.168.1.5:11434"))
-
     def test_profile_aliases_match_case_and_field_name_variations(self):
         reviewed_profile = {
             "full_name": "Jordan Avery",
@@ -105,6 +99,8 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
             "projects": ["Inventory API"],
             "skills": ["Python", "FastAPI"],
             "experience": ["Software Engineer | Northstar Systems | 2023-Present"],
+            "notice_period": "30 days",
+            "work_authorization": "Authorized to work in India",
         }
 
         self.assertEqual(
@@ -133,6 +129,20 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertEqual(
             _direct_profile_value({"label": "Most Recent Job Title"}, reviewed_profile),
             "Software Engineer",
+        )
+        self.assertEqual(
+            _direct_profile_value(
+                {"label": "Notice Period in Days"},
+                reviewed_profile,
+            ),
+            "30 days",
+        )
+        self.assertEqual(
+            _direct_profile_value(
+                {"label": "Are you authorized to work?"},
+                reviewed_profile,
+            ),
+            "Authorized to work in India",
         )
 
     def test_sensitive_field_names_with_underscores_are_excluded(self):
@@ -220,33 +230,28 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertIsNone(_normalize_model_suggestions({"answers": None}))
 
     def test_invalid_model_answer_shape_falls_back_to_verified_profile_facts(self):
-        class FakeResponse:
-            def raise_for_status(self):
-                return None
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                return type("Response", (), {
+                    "choices": [
+                        type("Choice", (), {
+                            "message": type("Message", (), {
+                                "content": json.dumps({"answers": None}),
+                            })(),
+                        })(),
+                    ],
+                })()
 
-            def json(self):
-                return {
-                    "message": {
-                        "content": json.dumps({"answers": None}),
-                    }
-                }
+        fake_client = type("FakeOpenAIClient", (), {
+            "chat": type("Chat", (), {"completions": FakeCompletions()})(),
+        })()
 
-        class FakeAsyncClient:
-            def __init__(self, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return None
-
-            async def post(self, *args, **kwargs):
-                return FakeResponse()
-
-        with patch("backend.services.field_mapper.httpx.AsyncClient", FakeAsyncClient):
+        with patch(
+            "backend.services.field_mapper._openai_client",
+            return_value=fake_client,
+        ):
             answers = asyncio.run(
-                map_fields_with_local_llm(
+                map_fields_with_llm(
                     [
                         {
                             "index": 0,
@@ -283,6 +288,74 @@ class VoluntaryRadioFillTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(filled)
             self.assertTrue(await page.locator('input[value="No_India"]').is_checked())
+            await browser.close()
+
+
+class ApplicationStepNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_advances_portal_specific_continue_label(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form>
+                    <label>Full name<input name="fullName" value="Asha Sharma" required></label>
+                    <button type="button" onclick="document.body.dataset.clicked='yes'">
+                        Continue to experience
+                    </button>
+                    <button type="submit" onclick="document.body.dataset.submitted='yes'">
+                        Submit application
+                    </button>
+                   </form>"""
+            )
+
+            advanced = await advance_if_page_valid(page)
+
+            self.assertTrue(advanced)
+            self.assertEqual(await page.locator("body").get_attribute("data-clicked"), "yes")
+            self.assertIsNone(await page.locator("body").get_attribute("data-submitted"))
+            await browser.close()
+
+
+class ApplicationAnswerCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_application_answer_is_reused_without_llm(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                '<label>Candidate current location<input name="current_location"></label>'
+            )
+            fields = await inspect(page)
+            profile = {
+                "_application_answers": {
+                    "current location": "Hyderabad, India",
+                    "current_location": "Hyderabad, India",
+                }
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_page_vision",
+                    new=AsyncMock(return_value={}),
+                ) as vision,
+                patch(
+                    "backend.browser.fill.map_fields_with_llm",
+                    new=AsyncMock(return_value={}),
+                ) as llm,
+            ):
+                filled = await fill_safe(
+                    page,
+                    fields,
+                    "",
+                    profile,
+                )
+
+            self.assertEqual(
+                await page.locator("input").input_value(),
+                "Hyderabad, India",
+            )
+            self.assertTrue(filled)
+            vision.assert_not_awaited()
+            llm.assert_not_awaited()
             await browser.close()
 
 
@@ -355,7 +428,7 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                         new=AsyncMock(return_value={}),
                     ),
                     patch(
-                        "backend.browser.fill.map_fields_with_local_llm",
+                        "backend.browser.fill.map_fields_with_llm",
                         new=AsyncMock(return_value={}),
                     ),
                 ):
@@ -471,6 +544,170 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                     )),
                     1,
                 )
+                await browser.close()
+
+    async def test_upload_resume_uses_hidden_input_associated_with_resume_label(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.docx"
+            resume_path.write_bytes(b"resume test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<label for="resumeUpload">Upload your CV / resume</label>
+                       <input id="resumeUpload" type="file" hidden accept=".pdf,.docx">"""
+                )
+
+                uploaded = await upload_resume(page, str(resume_path))
+
+                self.assertTrue(uploaded)
+                self.assertEqual(
+                    await page.locator("#resumeUpload").evaluate(
+                        "element => element.files.length"
+                    ),
+                    1,
+                )
+                await browser.close()
+
+    async def test_upload_resume_from_database_bytes_without_disk_file(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                '<label>Upload Resume<input type="file" accept=".pdf,.docx"></label>'
+            )
+
+            uploaded = await upload_resume(
+                page,
+                resume_bytes=b"%PDF-1.7 direct database upload",
+                resume_filename="candidate-resume.pdf",
+            )
+
+            self.assertTrue(uploaded)
+            file_details = await page.locator('input[type="file"]').evaluate(
+                """element => ({
+                    count: element.files.length,
+                    name: element.files[0]?.name || '',
+                    type: element.files[0]?.type || ''
+                })"""
+            )
+            self.assertEqual(file_details["count"], 1)
+            self.assertEqual(file_details["name"], "candidate-resume.pdf")
+            self.assertEqual(file_details["type"], "application/pdf")
+            await browser.close()
+
+    async def test_upload_resume_to_unlabeled_hidden_modal_input(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div role="dialog">
+                    <h2>Submit your application</h2>
+                    <button type="button">Upload</button>
+                    <input type="file" accept=".pdf,.doc,.docx" hidden>
+                   </div>"""
+            )
+
+            uploaded = await upload_resume(
+                page,
+                resume_bytes=b"%PDF-1.7 candidate resume",
+                resume_filename="candidate.docx",
+            )
+
+            self.assertTrue(uploaded)
+            self.assertEqual(
+                await page.locator('[role="dialog"] input[type="file"]').evaluate(
+                    "element => element.files.length"
+                ),
+                1,
+            )
+            await browser.close()
+
+    async def test_upload_resume_to_hidden_modal_file_input(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div role="dialog" aria-label="Upload your resume to apply">
+                    <button type="button">Upload resume</button>
+                    <input
+                        accept="application/pdf,application/msword,
+                        application/vnd.openxmlformats-officedocument.wordprocessingml.document,
+                        text/plain,application/rtf"
+                        type="file"
+                        tabindex="-1"
+                        style="display:none"
+                    >
+                   </div>"""
+            )
+
+            uploaded = await upload_resume(
+                page,
+                resume_bytes=b"%PDF-1.7 candidate resume",
+                resume_filename="candidate-resume.pdf",
+            )
+
+            self.assertTrue(uploaded)
+            self.assertEqual(
+                await page.locator('[role="dialog"] input[type="file"]').evaluate(
+                    "element => element.files.length"
+                ),
+                1,
+            )
+            await browser.close()
+
+    async def test_upload_resume_uses_resume_file_chooser_button(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.7 test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<button id="resumeButton" onclick="
+                        const input = document.createElement('input');
+                        input.type = 'file';
+                        input.id = 'chooserResume';
+                        document.body.appendChild(input);
+                        input.click();
+                    ">Choose resume</button>"""
+                )
+
+                uploaded = await upload_resume(page, str(resume_path))
+
+                self.assertTrue(uploaded)
+                await browser.close()
+
+    async def test_upload_resume_from_iframe_chooser_button(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.7 test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<iframe srcdoc="
+                        &lt;button onclick=&quot;
+                            const input=document.createElement('input');
+                            input.type='file';
+                            document.body.appendChild(input);
+                            input.click();
+                        &quot;&gt;Attach CV&lt;/button&gt;
+                    "></iframe>"""
+                )
+
+                uploaded = await upload_resume(page, str(resume_path))
+
+                self.assertTrue(uploaded)
                 await browser.close()
 
 

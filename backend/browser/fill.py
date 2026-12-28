@@ -1,13 +1,16 @@
 import logging
 import re
 import asyncio
+import mimetypes
+from pathlib import Path
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
 from backend.services.field_mapper import (
-    LocalLLMError,
-    map_fields_with_local_llm,
+    LLMError,
+    _field_is_excluded,
+    map_fields_with_llm,
     map_fields_with_page_vision,
 )
 from backend.browser.form_inspector import accept_terms_checkboxes
@@ -45,64 +48,168 @@ async def _custom_dropdown_options(page: Page, locator) -> list[dict]:
         return []
 
 
-async def upload_resume(page: Page, resume_path: str) -> bool:
-    if not resume_path:
+async def upload_resume(
+    page: Page,
+    resume_path: str = "",
+    resume_bytes: bytes | None = None,
+    resume_filename: str = "resume.pdf",
+) -> bool:
+    resume_payload = None
+    if resume_bytes:
+        resume_payload = {
+            "name": resume_filename or "resume.pdf",
+            "mimeType": mimetypes.guess_type(resume_filename)[0]
+            or "application/pdf",
+            "buffer": resume_bytes,
+        }
+    elif resume_path and Path(resume_path).is_file():
+        resume_payload = None
+    else:
+        logger.warning("Resume upload skipped: file is missing: %s", resume_path)
         return False
 
-    for frame in page.frames:
-        file_inputs = frame.locator('input[type="file"]')
-        for index in range(await file_inputs.count()):
-            locator = file_inputs.nth(index)
-            input_name = (await locator.get_attribute("name") or "").casefold()
-            input_id = (await locator.get_attribute("id") or "").casefold()
-            if "_systemfield_resume" in input_name or "_systemfield_resume" in input_id:
-                await locator.set_input_files(resume_path)
-                try:
-                    from backend.browser.form_inspector import accept_data_privacy_agreement
-                    await accept_data_privacy_agreement(page)
-                except ImportError:
-                    pass
-                return True
-        for index in range(await file_inputs.count()):
-            locator = file_inputs.nth(index)
-            if not await locator.is_enabled():
-                continue
-            attributes = " ".join(
-                filter(
-                    None,
-                    [
-                        await locator.get_attribute("name"),
-                        await locator.get_attribute("id"),
-                        await locator.get_attribute("accept"),
-                        await locator.evaluate(
-                            "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
-                        ),
-                    ],
-                )
+    async def set_file_input(locator) -> bool:
+        try:
+            existing_count = await locator.evaluate(
+                "element => element.files?.length || 0"
             )
-            if re_resume_field(attributes):
+            if existing_count:
+                return False
+            if resume_payload:
+                await locator.set_input_files(resume_payload)
+            else:
                 await locator.set_input_files(resume_path)
-                try:
-                    from backend.browser.form_inspector import accept_data_privacy_agreement
-                    await accept_data_privacy_agreement(page)
-                except ImportError:
-                    pass
+            await page.wait_for_timeout(300)
+            file_count = await locator.evaluate(
+                "element => element.files?.length || 0"
+            )
+            if not file_count:
+                return False
+            try:
+                from backend.browser.form_inspector import accept_data_privacy_agreement
+                await accept_data_privacy_agreement(page)
+            except ImportError:
+                pass
+            return True
+        except PlaywrightError as error:
+            logger.warning("Could not set resume file input: %s", error)
+            return False
+
+    frames = list(page.frames)
+    for frame in frames:
+        if frame.is_detached():
+            continue
+        file_inputs = frame.locator('input[type="file"]')
+        try:
+            input_count = await file_inputs.count()
+        except PlaywrightError:
+            continue
+
+        ranked_inputs = []
+        for index in range(input_count):
+            locator = file_inputs.nth(index)
+            try:
+                attributes = " ".join(
+                    filter(
+                        None,
+                        [
+                            await locator.get_attribute("name"),
+                            await locator.get_attribute("id"),
+                            await locator.get_attribute("accept"),
+                            await locator.get_attribute("aria-label"),
+                            await locator.evaluate(
+                                """element => {
+                                    const labels = [...(element.labels || [])]
+                                        .map(label => label.innerText || '');
+                                    const labelledBy = (element.getAttribute('aria-labelledby') || '')
+                                        .split(/\\s+/)
+                                        .map(id => document.getElementById(id)?.innerText || '')
+                                        .filter(Boolean);
+                                    const container = element.closest(
+                                        'label, dialog, [role="dialog"], section, article, div, fieldset'
+                                    );
+                                    return [
+                                        ...labels,
+                                        ...labelledBy,
+                                        element.getAttribute('aria-label') || '',
+                                        container?.innerText || ''
+                                    ].join(' ');
+                                }"""
+                            ),
+                        ],
+                    )
+                ).casefold()
+                in_active_dialog = await locator.evaluate(
+                    """element => {
+                        const dialog = element.closest('[role="dialog"], dialog');
+                        return !!dialog && (
+                            dialog.getAttribute('aria-hidden') !== 'true'
+                            && !!(dialog.offsetWidth || dialog.offsetHeight || dialog.getClientRects().length)
+                        );
+                    }"""
+                )
+                if "_systemfield_resume" in attributes:
+                    rank = 0
+                elif re.search(r"resume|curriculum vitae|\bcv\b", attributes):
+                    rank = 1 if in_active_dialog else 2
+                elif re_resume_field(attributes):
+                    rank = 1 if in_active_dialog and input_count == 1 else 3
+                else:
+                    rank = 1 if in_active_dialog and input_count == 1 else 4
+                ranked_inputs.append((rank, locator))
+            except PlaywrightError:
+                continue
+
+        for _, locator in sorted(ranked_inputs, key=lambda item: item[0]):
+            if await set_file_input(locator):
                 return True
 
     # Some portals hide the native input; use an associated resume/CV button
     # and attach the file through the resulting file chooser.
-    resume_button = page.get_by_role(
-        "button",
-        name=re.compile(r"(upload|attach).*(resume|cv)|(resume|cv).*(upload|attach)", re.I),
+    resume_button_pattern = re.compile(
+        r"(upload|attach|choose|browse|select|add).*(resume|cv|curriculum vitae|document|file)|"
+        r"(resume|cv|curriculum vitae|document|file).*(upload|attach|choose|browse|select|add)|"
+        r"^(upload|attach|browse|choose|select)\b",
+        re.I,
     )
-    if await resume_button.count():
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        resume_buttons = frame.locator(
+            'button, [role="button"], a, input[type="button"], input[type="submit"]'
+        )
         try:
-            async with page.expect_file_chooser(timeout=3000) as chooser_info:
-                await resume_button.first.click()
-            await (await chooser_info.value).set_files(resume_path)
-            return True
-        except PlaywrightError as error:
-            logger.warning("Could not upload resume through file chooser: %s", error)
+            button_count = await resume_buttons.count()
+        except PlaywrightError:
+            button_count = 0
+        for index in range(button_count):
+            button = resume_buttons.nth(index)
+            try:
+                if not await button.is_visible() or not await button.is_enabled():
+                    continue
+                label = " ".join(
+                    filter(
+                        None,
+                        [
+                            await button.inner_text(),
+                            await button.get_attribute("aria-label"),
+                            await button.get_attribute("title"),
+                            await button.get_attribute("value"),
+                        ],
+                    )
+                )
+                if not resume_button_pattern.search(label):
+                    continue
+                async with page.expect_file_chooser(timeout=5000) as chooser_info:
+                    await button.click(timeout=5000)
+                if resume_payload:
+                    await (await chooser_info.value).set_files(resume_payload)
+                else:
+                    await (await chooser_info.value).set_files(resume_path)
+                await page.wait_for_timeout(300)
+                return True
+            except PlaywrightError as error:
+                logger.warning("Could not upload resume through file chooser: %s", error)
     return False
 
 
@@ -299,10 +406,63 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
             await locator.check()
             await locator.dispatch_event("input")
             await locator.dispatch_event("change")
-            filled.append({"index": -1 - index, "label": label})
+            radio_field = {"label": label, "name": ""}
+            _learn_field_answer(radio_field, answer, profile)
+            filled.append({
+                "index": -1 - index,
+                "label": label,
+                "name": "",
+                "value": answer,
+                "keys": _field_cache_keys(radio_field),
+            })
         except PlaywrightError:
             continue
     return filled
+
+
+def _field_cache_keys(field: dict) -> list[str]:
+    keys = []
+    for key in ("label", "name", "placeholder", "context", "autocomplete"):
+        value = re.sub(r"\s+", " ", str(field.get(key) or "")).strip().casefold()
+        value = re.sub(r"[^a-z0-9]+", " ", value).strip()
+        if value and len(value) >= 3:
+            keys.append(value)
+    return list(dict.fromkeys(keys))
+
+
+def _cached_profile_answer(field: dict, profile: dict) -> str | None:
+    cache = profile.get("_application_answers")
+    if not isinstance(cache, dict):
+        return None
+    keys = _field_cache_keys(field)
+    for key in keys:
+        value = cache.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for key in keys:
+        key_terms = set(key.split())
+        for cache_key, value in cache.items():
+            if not isinstance(cache_key, str) or not isinstance(value, str):
+                continue
+            cache_terms = set(cache_key.split())
+            if not key_terms or not cache_terms:
+                continue
+            overlap = len(key_terms & cache_terms)
+            if overlap >= 2 and overlap == min(len(key_terms), len(cache_terms)):
+                return value.strip()
+    return None
+
+
+def _learn_field_answer(field: dict, value: str, profile: dict) -> None:
+    cache = profile.setdefault("_application_answers", {})
+    if not isinstance(cache, dict):
+        cache = {}
+        profile["_application_answers"] = cache
+    value = value.strip()
+    if not value or len(value) > 2000:
+        return
+    for key in _field_cache_keys(field):
+        cache[key] = value
 
 
 def _basic_profile_answer(field: dict, profile: dict) -> str | None:
@@ -455,8 +615,15 @@ async def fill_safe(
     resume_text: str,
     profile: dict,
     resume_path: str = "",
+    resume_bytes: bytes | None = None,
+    resume_filename: str = "resume.pdf",
 ) -> list[dict]:
-    resume_uploaded = await upload_resume(page, resume_path)
+    resume_uploaded = await upload_resume(
+        page,
+        resume_path,
+        resume_bytes=resume_bytes,
+        resume_filename=resume_filename,
+    )
     if resume_uploaded:
         logger.info("Uploaded resume into the application resume/CV field.")
 
@@ -467,7 +634,11 @@ async def fill_safe(
     for field in fields:
         if field.get("kind") == "resume_upload":
             continue
-        answer = _basic_profile_answer(field, profile)
+        if _field_is_excluded(field):
+            continue
+        answer = _cached_profile_answer(field, profile)
+        if not answer:
+            answer = _basic_profile_answer(field, profile)
         country_code_answer = _country_code_answer(field, profile)
         if country_code_answer:
             answer = country_code_answer
@@ -491,10 +662,23 @@ async def fill_safe(
                     answer = _format_phone(answer, field)
                 if not await _fill_text_control(locator, answer):
                     continue
+            _learn_field_answer(field, answer, profile)
             if field["tag"] != "select":
-                deterministic_filled.append({"index": field["index"], "label": field["label"]})
+                deterministic_filled.append({
+                    "index": field["index"],
+                    "label": field["label"],
+                    "name": field.get("name", ""),
+                    "value": answer,
+                    "keys": _field_cache_keys(field),
+                })
             else:
-                deterministic_filled.append({"index": field["index"], "label": field["label"]})
+                deterministic_filled.append({
+                    "index": field["index"],
+                    "label": field["label"],
+                    "name": field.get("name", ""),
+                    "value": answer,
+                    "keys": _field_cache_keys(field),
+                })
         except PlaywrightError as error:
             logger.warning("Could not deterministically fill field %r: %s", field["label"], error)
 
@@ -507,6 +691,17 @@ async def fill_safe(
         if await locator.is_visible() and await locator.is_enabled():
             field["options"] = await _custom_dropdown_options(page, locator)
 
+    deterministic_indexes = {item["index"] for item in deterministic_filled}
+    mapping_fields = [
+        field
+        for field in fields
+        if field["index"] not in deterministic_indexes
+        and not _field_is_excluded(field)
+        and _cached_profile_answer(field, profile) is None
+    ]
+    if not mapping_fields:
+        return deterministic_filled
+
     try:
         screenshot = await page.screenshot(full_page=False)
     except PlaywrightError:
@@ -518,18 +713,18 @@ async def fill_safe(
         try:
             return await map_fields_with_page_vision(
                 screenshot,
-                fields,
+                mapping_fields,
                 resume_text,
                 profile,
             )
-        except LocalLLMError as error:
+        except LLMError as error:
             logger.warning("Vision mapping unavailable; continuing without it: %s", error)
             return {}
 
     async def text_mapping():
         try:
-            return await map_fields_with_local_llm(fields, resume_text, profile)
-        except LocalLLMError as error:
+            return await map_fields_with_llm(mapping_fields, resume_text, profile)
+        except LLMError as error:
             logger.warning("Text/DOM mapping supplement failed: %s", error)
             return {}
 
@@ -552,7 +747,11 @@ async def fill_safe(
             continue
         if field["index"] in deterministic_indexes:
             continue
-        answer = answers.get(field["index"])
+        if _field_is_excluded(field):
+            continue
+        answer = _cached_profile_answer(field, profile)
+        if answer is None:
+            answer = answers.get(field["index"])
         country_code_answer = _country_code_answer(field, profile)
         if country_code_answer:
             answer = country_code_answer
@@ -611,7 +810,14 @@ async def fill_safe(
                 logger.warning("Could not fill field %r: %s", field["label"], error)
                 continue
 
-        filled.append({"index": field["index"], "label": field["label"]})
+        _learn_field_answer(field, answer, profile)
+        filled.append({
+            "index": field["index"],
+            "label": field["label"],
+            "name": field.get("name", ""),
+            "value": answer,
+            "keys": _field_cache_keys(field),
+        })
 
     await _repair_invalid_fields(page, fields, answers, profile)
     return filled
@@ -642,12 +848,56 @@ async def advance_if_page_valid(page: Page) -> bool:
         logger.info("Page validation blocked Next/Continue: %s", invalid)
         return False
 
+    script = """() => {
+      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const textOf = el => (
+        el.getAttribute('aria-label') ||
+        el.innerText ||
+        el.value ||
+        el.textContent ||
+        ''
+      ).replace(/\\s+/g, ' ').trim();
+      const controls = [...document.querySelectorAll(
+        'button, a, [role="button"], input[type="button"], input[type="submit"]'
+      )].filter(visible).filter(el => !el.disabled && el.getAttribute('aria-disabled') !== 'true');
+      const stepPattern = /\\b(next|continue|proceed|go to|save and continue|save & continue|review application|review and continue)\\b/i;
+      const finalPattern = /\\b(submit|send application|apply now|confirm and submit|finish)\\b/i;
+      const match = controls.find(el => {
+        const text = textOf(el);
+        return stepPattern.test(text) && !finalPattern.test(text);
+      });
+      if (!match) return false;
+      match.click();
+      return true;
+    }"""
+
+    try:
+        advanced = await page.evaluate(script)
+    except PlaywrightError as error:
+        logger.warning("Could not inspect Next/Continue controls: %s", error)
+        return False
+    if advanced:
+        await page.wait_for_timeout(750)
+        return True
+
     next_button = page.get_by_role(
         "button",
-        name=re.compile(r"^(next|continue|save and continue|save & continue)$", re.I),
+        name=re.compile(r".*(next|continue|proceed|save.*continue|review).*", re.I),
     )
     if await next_button.count():
-        await next_button.first.click(timeout=5000)
-        await page.wait_for_timeout(500)
-        return True
+        for index in range(await next_button.count()):
+            locator = next_button.nth(index)
+            try:
+                label = (
+                    await locator.inner_text()
+                    or await locator.get_attribute("aria-label")
+                    or ""
+                )
+                if re.search(r"\b(?:submit|send application|apply now|finish)\b", label, re.I):
+                    continue
+                await locator.click(timeout=5000)
+                await page.wait_for_timeout(750)
+                return True
+            except PlaywrightError:
+                continue
     return False

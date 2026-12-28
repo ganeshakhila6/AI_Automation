@@ -10,15 +10,14 @@ Run the complete local stack from Windows:
 start-dev.bat
 ```
 
-This starts PostgreSQL, Redis, Ollama, the FastAPI backend, and the Vite frontend in separate terminals.
+This starts PostgreSQL, Redis, the FastAPI backend, and the Vite frontend in separate terminals.
 
 1. Install Python 3.12+, PostgreSQL, Memurai, and Node.js.
-2. `Copy-Item .env.example .env`; set `API_TOKEN` and `POSTGRES_URI` for the `AI_Automation_DB` database. Keep PostgreSQL, Memurai, and Ollama installed and available locally.
+2. `Copy-Item .env.example .env`; set `API_TOKEN`, `POSTGRES_URI`, and `OPENAI_API_KEY` for the application.
 3. `python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r backend/requirements.txt`
 4. `playwright install chromium`
-5. Install Ollama and download the text model with `ollama pull qwen2.5:3b`. Screenshot-guided filling requires `ollama pull qwen2.5vl:7b`; set `OLLAMA_VISION_MODEL=qwen2.5vl:7b` in `.env`.
-Set `OLLAMA_NUM_CTX=32768` to give vision/text requests enough context.
-6. Start PostgreSQL, Memurai, and Ollama. `start-dev.bat` can start the Memurai service and Ollama when they are installed.
+5. Set `OPENAI_MODEL` and `OPENAI_VISION_MODEL` in `.env`; both default to `gpt-4o-mini`.
+6. Start PostgreSQL and Memurai. `start-dev.bat` can start Memurai when it is installed.
 7. `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001` (API at localhost:8001; do not use `--reload` on Windows because Playwright needs subprocess support)
 8. In another terminal: `cd frontend; npm install; npm run dev` (UI at localhost:5173)
 
