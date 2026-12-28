@@ -181,16 +181,20 @@ function App() {
   const [authMode, setAuthMode] = useState('employee');
   const [registeringCandidate, setRegisteringCandidate] = useState(false);
   const [inviteToken, setInviteToken] = useState(() => new URLSearchParams(window.location.search).get('invite') || '');
+  const [loginDetails, setLoginDetails] = useState({
+    employee: { email:'', password:'' },
+    candidate: { email:'', password:'' },
+  });
 
   /* identity */
   const [name, setName]       = useState('');
   const [email, setEmail]     = useState('');
-  const [password, setPassword] = useState('');
   const [candidateName, setCandidateName] = useState('');
 
   /* employee */
   const [assignedCandidates, setAssignedCandidates] = useState([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState('');
+  const [workspaceName, setWorkspaceName] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName]   = useState('');
   const [resume, setResume]       = useState('');
@@ -262,7 +266,7 @@ function App() {
   }
 
   function clearWS() {
-    setName(''); setFirstName(''); setLastName('');
+    setWorkspaceName(''); setFirstName(''); setLastName('');
     setResume(''); setResumeDetails(null);
     setSupportingDocument(''); setSupportingDocumentDetails(null);
     setProfile(null); setBatch(null); setApps([]);
@@ -276,7 +280,7 @@ function App() {
       const cp = d.candidate?.structured_profile||{};
       const dn = cp.full_name||d.candidate?.email||'';
       const p = splitName(dn);
-      setName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
+      setWorkspaceName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
       setProfile(cp);
       setResume(d.resume?.resume_id||''); setResumeDetails(d.resume||null);
       setSupportingDocument(d.supporting_document?.document_id||'');
@@ -306,17 +310,19 @@ function App() {
 
   /* ── Auth ────────────────────────────────────────────── */
   async function login() {
-    if (!email.trim()||!password) { toast('Enter your email and password.'); return; }
+    const credentials=loginDetails[authMode];
+    if (!credentials.email.trim()||!credentials.password) { toast('Enter your email and password.'); return; }
     try {
       const path = authMode==='candidate'&&registeringCandidate ? '/session/register' : '/session/login';
       const s = await api(path,{ method:'POST', body:JSON.stringify({
-        email:email.trim(), password, login_role:authMode,
+        email:credentials.email.trim(), password:credentials.password, login_role:authMode,
         ...(path==='/session/register'?{name:candidateName.trim()}:{}),
       })});
       const dn=s.name; const p=splitName(dn);
       setName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
       setEmail(s.email); setRole(s.role); setIsDemoAccount(Boolean(s.is_demo_account));
-      setLoggedIn(true); setMessage(''); setPassword('');
+      setLoggedIn(true); setMessage('');
+      setLoginDetails(current=>({...current,[authMode]:{...current[authMode],password:''}}));
       if (path==='/session/register') { setInviteToken(''); window.history.replaceState({},'',window.location.pathname); }
       if (s.role==='employee') await Promise.all([loadCandidateSummary(),loadAssignedCandidates()]);
       else if (s.role==='candidate') await loadCandidateDashboard();
@@ -328,7 +334,10 @@ function App() {
     if (inviteToken) {
       setAuthMode('candidate'); setRegisteringCandidate(true);
       api(`/session/invitation?token=${encodeURIComponent(inviteToken)}`)
-        .then(inv=>{ setEmail(inv.email||''); setCandidateName(inv.name||''); })
+        .then(inv=>{
+          setLoginDetails(current=>({...current,candidate:{...current.candidate,email:inv.email||'',password:''}}));
+          setCandidateName(inv.name||'');
+        })
         .catch(e=>toast(e.message));
     }
     const oq = new URLSearchParams(window.location.search);
@@ -351,6 +360,10 @@ function App() {
     setLoggedIn(false); setRole(null); setIsDemoAccount(false);
     clearWS(); setCandidates([]); setAssignedCandidates([]); setSelectedCandidateId('');
     setUrls(['']); setEmail(''); setCandidateName(''); setName('');
+    setLoginDetails(current=>({
+      employee:{...current.employee,password:''},
+      candidate:{...current.candidate,password:''},
+    }));
   }
 
   /* ── File uploads ────────────────────────────────────── */
@@ -362,11 +375,15 @@ function App() {
       setResume(d.resume_id);
       setResumeDetails({resume_id:d.resume_id,original_filename:d.original_filename,upload_timestamp:d.upload_timestamp});
       const pp={...d.parsed_profile};
-      const cn=[firstName.trim(),lastName.trim()].filter(Boolean).join(' ').trim()||name.trim()||pp.full_name||'';
+      const cn=[firstName.trim(),lastName.trim()].filter(Boolean).join(' ').trim()||
+        (role==='employee'?workspaceName:name).trim()||pp.full_name||'';
       if (cn) Object.assign(pp,{full_name:cn,...splitName(cn)});
       setProfile(cur=>{ const sd=cur?.supporting_document; return {...pp,...(sd?.parsed_profile||{}),...(sd?{supporting_document:sd}:{})}; });
       const p2=splitName(cn);
-      if (cn) { setName(cn); setFirstName(p2.first_name||''); setLastName(p2.last_name||''); }
+      if (cn) {
+        if (role==='employee') setWorkspaceName(cn);
+        setFirstName(p2.first_name||''); setLastName(p2.last_name||'');
+      }
       if (role==='candidate') await loadCandidateDashboard();
       toast('Resume parsed — review the profile below.');
     } catch(e) { toast(e.message); }
@@ -466,25 +483,30 @@ function App() {
         <h2 className="login-title">
           {authMode==='employee'?'Welcome back':registeringCandidate?'Create account':'Sign in'}
         </h2>
-        <form className="login-form" autoComplete="off" onSubmit={e=>{ e.preventDefault(); login(); }}>
+        <form key={authMode} className="login-form" autoComplete="off" onSubmit={e=>{ e.preventDefault(); login(); }}>
           {authMode==='candidate'&&registeringCandidate&&(
             <label>Full name<input type="text" autoComplete="name" maxLength={120} placeholder="Your full name"
               value={candidateName} onChange={e=>setCandidateName(e.target.value)} required /></label>
           )}
-          <label>Email<input type="email" autoComplete="username" autoFocus placeholder="you@example.com"
-            value={email} onChange={e=>setEmail(e.target.value)} required /></label>
-          <label>Password<input type="password" autoComplete={registeringCandidate?'new-password':'current-password'}
+          <label>Email<input type="email" name={`${authMode}-email`} autoComplete={`section-${authMode} username`} placeholder="you@example.com"
+            value={loginDetails[authMode].email}
+            onChange={e=>setLoginDetails(current=>({...current,[authMode]:{...current[authMode],email:e.target.value}}))} required /></label>
+          <label>Password<input type="password" name={`${authMode}-password`} autoComplete={`section-${authMode} ${registeringCandidate?'new-password':'current-password'}`}
             minLength={authMode==='candidate'&&registeringCandidate?MIN_PASSWORD_LENGTH:undefined}
             maxLength={1024} placeholder="••••••••"
-            value={password} onChange={e=>setPassword(e.target.value)} required /></label>
+            value={loginDetails[authMode].password}
+            onChange={e=>setLoginDetails(current=>({...current,[authMode]:{...current[authMode],password:e.target.value}}))} required /></label>
           <button className="login-submit" type="submit"
-            disabled={!email.trim()||!password||(authMode==='candidate'&&registeringCandidate&&!candidateName.trim())}>
+            disabled={!loginDetails[authMode].email.trim()||!loginDetails[authMode].password||(authMode==='candidate'&&registeringCandidate&&!candidateName.trim())}>
             {authMode==='candidate'&&registeringCandidate?'Create account':'Sign in'}
           </button>
         </form>
         <div className="login-footer">
           {authMode==='employee'
-            ?<button type="button" className="login-ghost" onClick={()=>{ setEmail('demo@example.com'); setPassword('DemoPass123!'); setMessage(''); }}>Use demo credentials</button>
+            ?<button type="button" className="login-ghost" onClick={()=>{
+              setLoginDetails(current=>({...current,employee:{...current.employee,email:'demo@example.com',password:'DemoPass123!'}}));
+              setMessage('');
+            }}>Use demo credentials</button>
             :<button type="button" className="login-ghost" onClick={()=>{ setRegisteringCandidate(!registeringCandidate); setMessage(''); }}>
               {registeringCandidate?'Already have an account? Sign in':"Don't have an account? Register"}
             </button>
@@ -850,14 +872,14 @@ function App() {
 
           {/* Employee profile hero */}
           <div className="profile-hero" style={{marginBottom:18}}>
-            <div className="profile-hero-banner" style={{background:'linear-gradient(135deg,#374151 0%,#1f2937 50%,#111827 100%)'}} />
+            <div className="profile-hero-banner" />
             <div className="profile-hero-body">
-              <div className="profile-hero-av" style={{background:'linear-gradient(135deg,#0f766e,#2dd4bf)'}}>{getInitials(name)}</div>
+                <div className="profile-hero-av" style={{background:'var(--a)'}}>{getInitials(workspaceName||selCand?.name||'')}</div>
               <div className="profile-hero-info">
-                <div className="profile-hero-name">{name||'Employee'}</div>
+                <div className="profile-hero-name">{workspaceName||selCand?.name||'Employee'}</div>
                 <div className="profile-hero-meta">
                   <I.Mail />{email||'—'}
-                  <span className="pill" style={{marginLeft:4,background:'rgba(13,148,136,.12)',color:'var(--accent)'}}>Employee</span>
+                  <span className="pill" style={{marginLeft:4}}>Employee</span>
                   {assignedCandidates.length>0&&(
                     <span className="pill" style={{background:'var(--ok-bg)',color:'var(--ok-text)'}}>
                       {assignedCandidates.length} candidate{assignedCandidates.length!==1?'s':''}
@@ -912,9 +934,9 @@ function App() {
                     <hr className="divider" />
                     <div className="fg2" style={{maxWidth:460}}>
                       <label>First name<input autoComplete="given-name" placeholder="First" value={firstName}
-                        onChange={e=>{ const v=e.target.value; setFirstName(v); const fn=[v,lastName].filter(p=>p.trim()).join(' ').trim(); setName(fn); setProfile(cur=>cur?{...cur,full_name:fn,first_name:v}:cur); }} /></label>
+                        onChange={e=>{ const v=e.target.value; setFirstName(v); const fn=[v,lastName].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,first_name:v}:cur); }} /></label>
                       <label>Last name<input autoComplete="family-name" placeholder="Last" value={lastName}
-                        onChange={e=>{ const v=e.target.value; setLastName(v); const fn=[firstName,v].filter(p=>p.trim()).join(' ').trim(); setName(fn); setProfile(cur=>cur?{...cur,full_name:fn,last_name:v}:cur); }} /></label>
+                        onChange={e=>{ const v=e.target.value; setLastName(v); const fn=[firstName,v].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,last_name:v}:cur); }} /></label>
                     </div>
                   </>
                 )}
