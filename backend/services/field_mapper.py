@@ -1,12 +1,10 @@
 import logging
-import ipaddress
 import json
 import re
 import base64
 import io
-from urllib.parse import urlparse
 
-import httpx
+from openai import APIError, AsyncOpenAI
 from PIL import Image
 
 from backend.config import settings
@@ -54,7 +52,7 @@ SENSITIVE_FIELD_TERMS = (
 )
 
 
-class LocalLLMError(RuntimeError):
+class OpenAIError(RuntimeError):
     pass
 
 
@@ -74,16 +72,6 @@ def _field_description(field: dict) -> str:
             for key in ("label", "name", "placeholder", "context", "autocomplete")
         )
     )
-
-
-def _is_local_endpoint(url: str) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password:
-        return False
-    try:
-        return ipaddress.ip_address(parsed.hostname).is_loopback
-    except ValueError:
-        return False
 
 
 def _field_is_excluded(field: dict) -> bool:
@@ -252,7 +240,7 @@ def _answer_fits_field(field: dict, value: str) -> bool:
 
 def validate_suggestions(fields: list[dict], suggestions: object, source: str) -> dict[int, str]:
     if not isinstance(suggestions, list):
-        raise LocalLLMError("The local model returned an invalid answer list.")
+        raise OpenAIError("The OpenAI model returned an invalid answer list.")
 
     fields_by_index = {field["index"]: field for field in fields}
     accepted: dict[int, str] = {}
@@ -384,7 +372,33 @@ def _direct_profile_answers(
     return validate_suggestions(fields, direct_suggestions, source)
 
 
-async def map_fields_with_local_llm(
+async def _openai_json(model: str, messages: list[dict]) -> object:
+    if not settings.openai_api_key:
+        raise OpenAIError(
+            "OPENAI_API_KEY is not configured. Add the paid API key to .env."
+        )
+    try:
+        client = AsyncOpenAI(
+            api_key=settings.openai_api_key,
+            timeout=settings.openai_timeout_seconds,
+        )
+        response = await client.chat.completions.create(
+            model=model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0,
+        )
+        content = response.choices[0].message.content
+        if not content:
+            raise OpenAIError("OpenAI returned an empty response.")
+        return json.loads(content)
+    except APIError as error:
+        raise OpenAIError(f"OpenAI request failed: {error}") from error
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        raise OpenAIError(f"OpenAI returned an invalid response: {error}") from error
+
+
+async def map_fields_with_openai(
     fields: list[dict],
     resume_text: str,
     profile: dict,
@@ -393,11 +407,6 @@ async def map_fields_with_local_llm(
         return {}
     if len(fields) > MAX_FIELDS:
         fields = fields[:MAX_FIELDS]
-    if not _is_local_endpoint(settings.ollama_base_url):
-        raise LocalLLMError(
-            "The LLM endpoint must be a local HTTP address; resume data is never sent remotely."
-        )
-
     resume_text = resume_text[:MAX_RESUME_CHARS]
     profile_json = json.dumps(profile, ensure_ascii=False, default=str)
     source = f"{resume_text}\n{profile_json}"
@@ -460,55 +469,42 @@ async def map_fields_with_local_llm(
         'with this shape: {"answers":[{"index":0,"value":"exact text","evidence":"exact quote"}]}.'
     )
     try:
-        async with httpx.AsyncClient(
-            timeout=settings.ollama_timeout_seconds,
-            trust_env=False,
-        ) as client:
-            response = await client.post(
-                f"{settings.ollama_base_url.rstrip('/')}/api/chat",
-                json={
-                    "model": settings.ollama_model,
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0, "num_ctx": settings.ollama_num_ctx},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {
-                            "role": "user",
-                            "content": json.dumps(request_data, ensure_ascii=False),
-                        },
-                    ],
+        decoded = await _openai_json(
+            settings.openai_model,
+            [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": json.dumps(request_data, ensure_ascii=False),
                 },
-            )
-            response.raise_for_status()
-            content = response.json()["message"]["content"]
-            decoded = json.loads(content)
-    except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            ],
+        )
+    except OpenAIError as error:
         if direct_answers:
             logger.warning(
-                "Local Ollama mapping failed; using %d validated profile field(s): %s",
+                "OpenAI mapping failed; using %d validated profile field(s): %s",
                 len(direct_answers),
                 error,
             )
             return direct_answers
-        raise LocalLLMError(
-            "The local Ollama model could not map the form fields. "
-            "Check that Ollama is running and the configured model is installed."
+        raise OpenAIError(
+            "OpenAI could not map the form fields. "
+            "Check the API key, model configuration, and account billing."
         ) from error
 
     suggestions = _normalize_model_suggestions(decoded)
     if suggestions is None:
         logger.warning(
-            "Local Ollama returned an unsupported answer shape; type=%s, top-level fields=%s.",
+            "OpenAI returned an unsupported answer shape; type=%s, top-level fields=%s.",
             type(decoded).__name__,
             sorted(str(key) for key in decoded) if isinstance(decoded, dict) else [],
         )
         if direct_answers:
             return direct_answers
-        raise LocalLLMError(
-            "The local model response did not contain a recognized answer list "
+        raise OpenAIError(
+            "The OpenAI response did not contain a recognized answer list "
             f"(response type: {type(decoded).__name__}). "
-            "Check the configured Ollama model or retry the application."
+            "Check the configured OpenAI model or retry the application."
         )
     answers = validate_suggestions(fields, suggestions, source)
     for index, value in direct_answers.items():
@@ -568,23 +564,17 @@ def _hybrid_retrieval_hints(
     return [chunk for _, chunk in scored[:5]]
 
 
-async def map_fields_with_page_vision(
+async def map_fields_with_openai_vision(
     screenshot: bytes,
     fields: list[dict],
     resume_text: str,
     profile: dict,
 ) -> dict[int, str]:
     """Map visible application placeholders using a screenshot and the resume."""
-    if not settings.ollama_vision_model:
-        raise LocalLLMError(
-            "Screenshot-guided filling requires OLLAMA_VISION_MODEL; "
-            "no text/DOM fallback is enabled."
-        )
+    if not settings.openai_vision_model:
+        raise OpenAIError("Screenshot-guided filling requires OPENAI_VISION_MODEL.")
     if not fields or not screenshot:
         return {}
-    if not _is_local_endpoint(settings.ollama_base_url):
-        raise LocalLLMError("The vision LLM endpoint must be a local HTTP address.")
-
     request_fields = [
         {
             "index": field["index"],
@@ -632,51 +622,49 @@ async def map_fields_with_page_vision(
 
         vision_resume = resume_text[:3000]
         vision_fields = request_fields[:100]
-        async with httpx.AsyncClient(timeout=settings.ollama_timeout_seconds, trust_env=False) as client:
-            payload = {
-                "model": settings.ollama_vision_model,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0, "num_ctx": settings.ollama_num_ctx},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Resume/profile:\n"
-                            + vision_resume
-                            + "\nProfile JSON:\n"
-                            + json.dumps(profile, ensure_ascii=False, default=str)[:5000]
-                            + "\nVisible fields:\n"
-                            + json.dumps(vision_fields, ensure_ascii=False)
-                        ),
-                        "images": [base64.b64encode(screenshot_data).decode("ascii")],
-                    },
-                ],
-            }
-            response = await client.post(
-                f"{settings.ollama_base_url.rstrip('/')}/api/chat",
-                json=payload,
-            )
-            if response.status_code >= 400:
-                detail = response.text[:1000]
-                raise LocalLLMError(
-                    f"Ollama vision HTTP {response.status_code}: {detail}"
-                )
-            decoded = json.loads(response.json()["message"]["content"])
-    except LocalLLMError:
+        decoded = await _openai_json(
+            settings.openai_vision_model,
+            [
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Resume/profile:\n"
+                                + vision_resume
+                                + "\nProfile JSON:\n"
+                                + json.dumps(profile, ensure_ascii=False, default=str)[:5000]
+                                + "\nVisible fields:\n"
+                                + json.dumps(vision_fields, ensure_ascii=False)
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/jpeg;base64,"
+                                + base64.b64encode(screenshot_data).decode("ascii"),
+                                "detail": "high",
+                            },
+                        },
+                    ],
+                },
+            ],
+        )
+    except OpenAIError:
         raise
-    except (httpx.HTTPError, KeyError, OSError, TypeError, ValueError) as error:
+    except (OSError, TypeError, ValueError) as error:
         detail = f"{type(error).__name__}: {error!r}"
         if not str(error):
             detail = type(error).__name__
-        raise LocalLLMError(
+        raise OpenAIError(
             f"The page vision model could not analyze the screenshot: {detail}"
         ) from error
 
     suggestions = _normalize_model_suggestions(decoded)
     if suggestions is None:
-        raise LocalLLMError(
+        raise OpenAIError(
             "The page vision model returned an unsupported answer shape; "
             "no text/DOM fallback is enabled."
         )
@@ -687,12 +675,12 @@ async def map_fields_with_page_vision(
     return answers
 
 
-async def find_page_actions_with_vision(screenshot: bytes) -> list[dict]:
+async def find_page_actions_with_openai_vision(screenshot: bytes) -> list[dict]:
     """Identify cookie, chatbot, and application-opening controls in a screenshot."""
-    if not settings.ollama_vision_model:
-        raise LocalLLMError("No vision model is configured.")
-    if not screenshot or not _is_local_endpoint(settings.ollama_base_url):
-        raise LocalLLMError("Page-action vision requires a local Ollama endpoint.")
+    if not settings.openai_vision_model:
+        raise OpenAIError("No OpenAI vision model is configured.")
+    if not screenshot:
+        raise OpenAIError("No screenshot was provided for page-action vision.")
 
     try:
         with Image.open(io.BytesIO(screenshot)) as image:
@@ -705,52 +693,66 @@ async def find_page_actions_with_vision(screenshot: bytes) -> list[dict]:
                 )
             encoded = io.BytesIO()
             image.save(encoded, format="JPEG", quality=65)
-        async with httpx.AsyncClient(
-            timeout=settings.ollama_timeout_seconds,
-            trust_env=False,
-        ) as client:
-            response = await client.post(
-                f"{settings.ollama_base_url.rstrip('/')}/api/chat",
-                json={
-                    "model": settings.ollama_vision_model,
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0, "num_ctx": settings.ollama_num_ctx},
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
+        decoded = await _openai_json(
+            settings.openai_vision_model,
+            [
+                {
+                    "role": "system",
+                    "content": (
                                 "Inspect the job application page screenshot. Identify only "
                                 "visible controls needed for the opening sequence. Return "
                                 "JSON with an actions array. Supported action values are "
-                                "accept_cookies, close_chatbot, open_application. Each "
+                                "accept_cookies, close_chatbot, open_application, "
+                                "autofill_resume, sign_in_with_email. Each "
                                 "action must include the exact visible text/label. "
                                 "Do not identify the application form Submit button or "
                                 "final submission controls."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Find any visible cookie Accept/Allow control, chatbot "
+                                "close/X control, Apply/Apply Now/Start Apply/Application "
+                                "opening control, Autofill with Resume/Fill with Resume/"
+                                "Upload Resume/Upload File control, and Sign in with email "
+                                "control. Return "
+                                '{"actions":[{"action":"open_application","label":"Apply Now"}]}. '
+                                "Use autofill_resume for resume-upload or resume-autofill "
+                                "controls, and sign_in_with_email for the email sign-in "
+                                "choice. "
+                                "If none exist, return {\"actions\":[]}."
                             ),
                         },
                         {
-                            "role": "user",
-                            "content": (
-                                "Find any visible cookie Accept/Allow control, chatbot "
-                                "close/X control, and Apply/Apply Now/Start Apply/Application "
-                                "opening control. Return "
-                                '{"actions":[{"action":"open_application","label":"Apply Now"}]}. '
-                                "If none exist, return {\"actions\":[]}."
-                            ),
-                            "images": [base64.b64encode(encoded.getvalue()).decode("ascii")],
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/jpeg;base64,"
+                                + base64.b64encode(encoded.getvalue()).decode("ascii"),
+                                "detail": "high",
+                            },
                         },
                     ],
                 },
-            )
-            response.raise_for_status()
-            decoded = json.loads(response.json()["message"]["content"])
-    except (httpx.HTTPError, KeyError, OSError, TypeError, ValueError) as error:
-        raise LocalLLMError(f"Page-action vision failed: {type(error).__name__}: {error}") from error
+            ],
+        )
+    except OpenAIError:
+        raise
+    except (OSError, TypeError, ValueError) as error:
+        raise OpenAIError(f"Page-action vision failed: {type(error).__name__}: {error}") from error
 
     if not isinstance(decoded, dict) or not isinstance(decoded.get("actions"), list):
         return []
-    supported = {"accept_cookies", "close_chatbot", "open_application"}
+    supported = {
+        "accept_cookies",
+        "close_chatbot",
+        "open_application",
+        "autofill_resume",
+        "sign_in_with_email",
+    }
     actions = []
     for item in decoded["actions"]:
         if not isinstance(item, dict):

@@ -56,7 +56,7 @@ from backend.services.resume_parser import (
     supporting_profile as supporting_profile_from_text,
 )
 from backend.services.document_cache import cache_document, get_cached_document
-from backend.services.field_mapper import LocalLLMError
+from backend.services.field_mapper import OpenAIError
 from backend.services.portal_credentials import (
     decrypt_password,
     default_password,
@@ -1391,7 +1391,10 @@ async def _run_application(aid:str):
 
         async def open_application_page(current_page: Page) -> Page | None:
             try:
-                opened_page = await open_application_form(current_page)
+                opened_page = await open_application_form(
+                    current_page,
+                    resume_path=str(resume_path),
+                )
             except PlaywrightError:
                 if current_page.is_closed():
                     await mark_page_closed("application navigation")
@@ -1860,9 +1863,9 @@ async def _run_application(aid:str):
                     break
                 if not has_application_fields(fields):
                     break
-        except LocalLLMError as error:
+        except OpenAIError as error:
             filled = []
-            llm_message = f" Local LLM unavailable: {error}"
+            llm_message = f" OpenAI unavailable: {error}"
         await page.bring_to_front()
         status = "Ready for review" if filled else "Opened for manual entry"
         if not has_application_fields(fields):

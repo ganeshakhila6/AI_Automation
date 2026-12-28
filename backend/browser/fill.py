@@ -6,9 +6,9 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
 
 from backend.services.field_mapper import (
-    LocalLLMError,
-    map_fields_with_local_llm,
-    map_fields_with_page_vision,
+    OpenAIError,
+    map_fields_with_openai,
+    map_fields_with_openai_vision,
 )
 from backend.browser.form_inspector import accept_terms_checkboxes
 
@@ -516,20 +516,20 @@ async def fill_safe(
         if not screenshot:
             return {}
         try:
-            return await map_fields_with_page_vision(
+            return await map_fields_with_openai_vision(
                 screenshot,
                 fields,
                 resume_text,
                 profile,
             )
-        except LocalLLMError as error:
+        except OpenAIError as error:
             logger.warning("Vision mapping unavailable; continuing without it: %s", error)
             return {}
 
     async def text_mapping():
         try:
-            return await map_fields_with_local_llm(fields, resume_text, profile)
-        except LocalLLMError as error:
+            return await map_fields_with_openai(fields, resume_text, profile)
+        except OpenAIError as error:
             logger.warning("Text/DOM mapping supplement failed: %s", error)
             return {}
 

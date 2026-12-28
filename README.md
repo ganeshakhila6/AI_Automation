@@ -10,15 +10,32 @@ Run the complete local stack from Windows:
 start-dev.bat
 ```
 
-This starts PostgreSQL, Redis, Ollama, the FastAPI backend, and the Vite frontend in separate terminals.
+This starts PostgreSQL, Redis, the FastAPI backend, and the Vite frontend in separate terminals.
+
+## Docker
+
+Copy `.env.example` to `.env`, set `POSTGRES_PASSWORD`, `API_TOKEN`, and
+`CREDENTIALS_ENCRYPTION_KEY`, then run:
+
+```powershell
+docker compose up --build
+```
+
+Open `http://localhost:5173`. The backend API is at `http://localhost:8001`,
+PostgreSQL is at `localhost:5432` and Redis at `localhost:6379`.
+
+Stop and remove containers:
+
+```powershell
+docker compose down
+```
 
 1. Install Python 3.12+, PostgreSQL, Memurai, and Node.js.
-2. `Copy-Item .env.example .env`; set `API_TOKEN` and `POSTGRES_URI` for the `AI_Automation_DB` database. Keep PostgreSQL, Memurai, and Ollama installed and available locally.
+2. `Copy-Item .env.example .env`; set `API_TOKEN`, `POSTGRES_URI`, and `OPENAI_API_KEY` for the `AI_Automation_DB` database. Keep PostgreSQL and Memurai installed and available locally.
 3. `python -m venv .venv; .\.venv\Scripts\Activate.ps1; pip install -r backend/requirements.txt`
 4. `playwright install chromium`
-5. Install Ollama and download the text model with `ollama pull qwen2.5:3b`. Screenshot-guided filling requires `ollama pull qwen2.5vl:7b`; set `OLLAMA_VISION_MODEL=qwen2.5vl:7b` in `.env`.
-Set `OLLAMA_NUM_CTX=32768` to give vision/text requests enough context.
-6. Start PostgreSQL, Memurai, and Ollama. `start-dev.bat` can start the Memurai service and Ollama when they are installed.
+5. Set `OPENAI_MODEL` and `OPENAI_VISION_MODEL` in `.env` if you want to override the default `gpt-4o-mini` models.
+6. Start PostgreSQL and Memurai. `start-dev.bat` can start the Memurai service when it is installed.
 7. `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001` (API at localhost:8001; do not use `--reload` on Windows because Playwright needs subprocess support)
 8. In another terminal: `cd frontend; npm install; npm run dev` (UI at localhost:5173)
 
@@ -49,6 +66,6 @@ For local testing only, the employee demo login is `demo@example.com` / `DemoPas
 4. Configure candidate Google OAuth with `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` (or `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`), the mailbox callback URI (`GOOGLE_MAILBOX_REDIRECT_URI` or `GOOGLE_REDIRECT_URI`), and only the Gmail read-only scope. Configure Microsoft OAuth for its redirect URI and delegated `User.Read` / `Mail.Read` permissions. The separate platform Gmail sender and redirect URI are only needed for the optional invitation API, not candidate self-registration. No live provider credentials are included in this repository.
 5. Candidates upload their resume and optional supporting document once from the candidate dashboard. The latest uploads are reused automatically for later applications; uploading another file replaces the current version while keeping prior versions available to view or download. Candidates can manage these documents and connect or disconnect mailbox access from their dashboard. OAuth state is short-lived and single-use; mailbox tokens are encrypted at rest and the connected address must match the candidate account email. Matching mailbox consent marks the candidate email as verified; it is optional and not required for candidate sign-in.
 
-The UI proxies `/api` requests to localhost:8001; keep both development servers running. API docs: `http://localhost:8001/docs`. When a login page presents a recognized OTP field, the application checks the candidate's connected Google mailbox for a recent, unique code addressed to that candidate and correlated with the job/login domain. The code is entered only in a recognized OTP field; ambiguous, unavailable, Microsoft, CAPTCHA, password-change, or unsupported login steps remain manual. OTP values are not stored or logged. `OTP_WAIT_SECONDS` and `OTP_POLL_INTERVAL_SECONDS` configure the bounded Gmail polling window. The app never submits job applications on your behalf; users must review and submit manually on the job site. Batch requests still use FastAPI background tasks; Celery/Redis is configured but is not yet the application dispatcher. The local Ollama model compares field labels, names, placeholders and accessible form context with resume facts semantically. Sensitive, consent, ambiguous or unsupported fields remain blank. Resume data is sent only to the local Ollama endpoint, which must be a loopback address. Job URLs must resolve to public IP addresses. `ALLOWED_DOMAINS` is empty by default for local development; set it to comma-separated domain suffixes (for example, `greenhouse.io,lever.co`) to restrict destinations in deployment.
+The UI proxies `/api` requests to localhost:8001; keep both development servers running. API docs: `http://localhost:8001/docs`. When a login page presents a recognized OTP field, the application checks the candidate's connected Google mailbox for a recent, unique code addressed to that candidate and correlated with the job/login domain. The code is entered only in a recognized OTP field; ambiguous, unavailable, Microsoft, CAPTCHA, password-change, or unsupported login steps remain manual. OTP values are not stored or logged. `OTP_WAIT_SECONDS` and `OTP_POLL_INTERVAL_SECONDS` configure the bounded Gmail polling window. The app never submits job applications on your behalf; users must review and submit manually on the job site. Batch requests still use FastAPI background tasks; Celery/Redis is configured but is not yet the application dispatcher. OpenAI compares field labels, names, placeholders, screenshots, and accessible form context with resume facts semantically. Sensitive, consent, ambiguous or unsupported fields remain blank. Resume data is sent only to OpenAI through the configured API key. Job URLs must resolve to public IP addresses. `ALLOWED_DOMAINS` is empty by default for local development; set it to comma-separated domain suffixes (for example, `greenhouse.io,lever.co`) to restrict destinations in deployment.
 
 Celery worker entry point: `celery -A backend.workers.celery_app.celery worker --loglevel=INFO`. Batch requests currently use FastAPI background tasks; production wiring to Celery and LangGraph checkpoints remains incomplete. CAPTCHA/MFA and auth barriers require manual handling. Before production use, add deployment-grade rate limiting, secure secret management, retention controls, and security review.

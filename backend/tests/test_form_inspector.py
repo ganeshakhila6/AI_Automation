@@ -1,14 +1,129 @@
 import asyncio
+import io
 import unittest
+from pathlib import Path
+import tempfile
 from unittest.mock import AsyncMock, patch
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
+from PIL import Image
 
 import backend.browser.form_inspector as form_inspector
 
 
 class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_openai_page_actions_include_resume_and_email_sign_in(self):
+        screenshot = io.BytesIO()
+        Image.new("RGB", (100, 100), "white").save(screenshot, format="PNG")
+
+        with patch(
+            "backend.services.field_mapper._openai_json",
+            new=AsyncMock(
+                return_value={
+                    "actions": [
+                        {
+                            "action": "autofill_resume",
+                            "label": "Autofill with Resume",
+                        },
+                        {
+                            "action": "sign_in_with_email",
+                            "label": "Sign in with email",
+                        },
+                    ]
+                }
+            ),
+        ):
+            actions = await form_inspector.find_page_actions_with_openai_vision(
+                screenshot.getvalue()
+            )
+
+        self.assertEqual(
+            actions,
+            [
+                {
+                    "action": "autofill_resume",
+                    "label": "Autofill with Resume",
+                },
+                {
+                    "action": "sign_in_with_email",
+                    "label": "Sign in with email",
+                },
+            ],
+        )
+
+    async def test_openai_autofill_resume_action_uploads_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            resume_path = Path(directory) / "resume.pdf"
+            resume_path.write_bytes(b"%PDF-1.7 test")
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(
+                    """<button type="button" onclick="
+                        const input = document.createElement('input');
+                        input.type = 'file';
+                        input.name = 'resume';
+                        document.body.appendChild(input);
+                        input.click();
+                       ">Autofill with Resume</button>"""
+                )
+
+                with patch.object(
+                    form_inspector,
+                    "find_page_actions_with_openai_vision",
+                    new_callable=AsyncMock,
+                    return_value=[
+                        {
+                            "action": "autofill_resume",
+                            "label": "Autofill with Resume",
+                        }
+                    ],
+                ) as vision:
+                    await form_inspector.open_application_form(
+                        page,
+                        resume_path=str(resume_path),
+                    )
+
+                self.assertEqual(
+                    await page.locator('input[type="file"]').evaluate(
+                        "element => element.files[0]?.name"
+                    ),
+                    "resume.pdf",
+                )
+                vision.assert_awaited_once()
+                await browser.close()
+
+    async def test_openai_sign_in_with_email_action_opens_email_form(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                    document.body.innerHTML =
+                        '<label>Email<input name=email></label>' +
+                        '<label>Password<input type=password name=password></label>'
+                   ">Sign in with email</button>"""
+            )
+
+            with patch.object(
+                form_inspector,
+                "find_page_actions_with_openai_vision",
+                new_callable=AsyncMock,
+                return_value=[
+                    {
+                        "action": "sign_in_with_email",
+                        "label": "Sign in with email",
+                    }
+                ],
+            ) as vision:
+                await form_inspector.open_application_form(page)
+
+            self.assertTrue(await page.locator('input[name="email"]').is_visible())
+            self.assertTrue(await page.locator('input[name="password"]').is_visible())
+            vision.assert_awaited_once()
+            await browser.close()
+
     async def test_accepts_location_prompt_and_terms_checkboxes(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -151,7 +266,7 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(
                 form_inspector,
-                "find_page_actions_with_vision",
+                "find_page_actions_with_openai_vision",
                 new_callable=AsyncMock,
             ) as vision:
                 page = await form_inspector.open_application_form(page)
@@ -185,7 +300,7 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 ) as screenshot,
                 patch.object(
                     form_inspector,
-                    "find_page_actions_with_vision",
+                    "find_page_actions_with_openai_vision",
                     new_callable=AsyncMock,
                     side_effect=slow_vision,
                 ) as vision,
@@ -209,7 +324,7 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             with patch.object(
                 form_inspector,
-                "find_page_actions_with_vision",
+                "find_page_actions_with_openai_vision",
                 new_callable=AsyncMock,
                 return_value=[{"action": "open_application", "label": "Apply Now"}],
             ) as vision:

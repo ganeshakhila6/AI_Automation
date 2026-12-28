@@ -1,6 +1,6 @@
 import asyncio
-import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from backend.browser.fill import (
@@ -15,9 +15,9 @@ from playwright.async_api import async_playwright
 from backend.services.field_mapper import (
     _direct_profile_value,
     _field_is_excluded,
-    _is_local_endpoint,
     _normalize_model_suggestions,
-    map_fields_with_local_llm,
+    _openai_json,
+    map_fields_with_openai,
     validate_suggestions,
 )
 from backend.browser.fill import upload_resume
@@ -26,6 +26,52 @@ from backend.browser.form_inspector import inspect
 
 
 class LLMFieldMappingValidationTests(unittest.TestCase):
+    def test_openai_json_uses_configured_model_and_json_response_format(self):
+        captured = {}
+
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(content='{"answers": []}')
+                        )
+                    ]
+                )
+
+        class FakeAsyncOpenAI:
+            def __init__(self, **kwargs):
+                captured["client"] = kwargs
+                self.chat = SimpleNamespace(completions=FakeCompletions())
+
+        with (
+            patch(
+                "backend.services.field_mapper.AsyncOpenAI",
+                FakeAsyncOpenAI,
+            ),
+            patch(
+                "backend.services.field_mapper.settings.openai_api_key",
+                "test-key",
+            ),
+            patch(
+                "backend.services.field_mapper.settings.openai_timeout_seconds",
+                12,
+            ),
+        ):
+            result = asyncio.run(
+                _openai_json(
+                    "test-model",
+                    [{"role": "user", "content": "Return JSON"}],
+                )
+            )
+
+        self.assertEqual(result, {"answers": []})
+        self.assertEqual(captured["client"]["api_key"], "test-key")
+        self.assertEqual(captured["client"]["timeout"], 12)
+        self.assertEqual(captured["model"], "test-model")
+        self.assertEqual(captured["response_format"], {"type": "json_object"})
+
     def test_separate_country_code_phone_field_uses_national_number(self):
         field = {
             "label": "Phone number",
@@ -89,12 +135,6 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
             "resume-password\n123456",
         )
         self.assertEqual(answers, {})
-
-    def test_accepts_only_local_llm_endpoints(self):
-        self.assertTrue(_is_local_endpoint("http://127.0.0.1:11434"))
-        self.assertFalse(_is_local_endpoint("http://localhost:11434"))
-        self.assertFalse(_is_local_endpoint("https://api.example.com"))
-        self.assertFalse(_is_local_endpoint("http://192.168.1.5:11434"))
 
     def test_profile_aliases_match_case_and_field_name_variations(self):
         reviewed_profile = {
@@ -220,33 +260,12 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertIsNone(_normalize_model_suggestions({"answers": None}))
 
     def test_invalid_model_answer_shape_falls_back_to_verified_profile_facts(self):
-        class FakeResponse:
-            def raise_for_status(self):
-                return None
-
-            def json(self):
-                return {
-                    "message": {
-                        "content": json.dumps({"answers": None}),
-                    }
-                }
-
-        class FakeAsyncClient:
-            def __init__(self, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return None
-
-            async def post(self, *args, **kwargs):
-                return FakeResponse()
-
-        with patch("backend.services.field_mapper.httpx.AsyncClient", FakeAsyncClient):
+        with patch(
+            "backend.services.field_mapper._openai_json",
+            new=AsyncMock(return_value={"answers": None}),
+        ):
             answers = asyncio.run(
-                map_fields_with_local_llm(
+                map_fields_with_openai(
                     [
                         {
                             "index": 0,
@@ -351,11 +370,11 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
 
                 with (
                     patch(
-                        "backend.browser.fill.map_fields_with_page_vision",
+                        "backend.browser.fill.map_fields_with_openai_vision",
                         new=AsyncMock(return_value={}),
                     ),
                     patch(
-                        "backend.browser.fill.map_fields_with_local_llm",
+                        "backend.browser.fill.map_fields_with_openai",
                         new=AsyncMock(return_value={}),
                     ),
                 ):
@@ -476,3 +495,4 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+    _openai_json,

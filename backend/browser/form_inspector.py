@@ -10,8 +10,8 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from backend.utils.url_validation import validate_job_url
 from backend.services.field_mapper import (
-    LocalLLMError,
-    find_page_actions_with_vision,
+    OpenAIError,
+    find_page_actions_with_openai_vision,
 )
 
 NON_APPLICATION_FIELD = re.compile(
@@ -23,6 +23,13 @@ AUTHENTICATION_FIELD = re.compile(
     re.IGNORECASE,
 )
 PAGE_ACTION_VISION_TIMEOUT_SECONDS = 5
+PRIORITY_PAGE_ACTION_PATTERN = re.compile(
+    r"\b(?:autofill|auto[- ]?fill|fill|upload)\b.*\b(?:resume|cv|file|document)\b"
+    r"|(?:resume|cv|file|document).*"
+    r"\b(?:autofill|auto[- ]?fill|fill|upload)\b"
+    r"|sign[- ]?in with email",
+    re.IGNORECASE,
+)
 OPEN_APPLICATION_ACTION_SCRIPT = r"""() => {
     const matches = el => {
       const action = /(?:\bapply\b|\beasy apply\b|\b(?:start|continue|begin|open|enter|go to) (?:to |your |the )?(?:application|application form)\b|\b(?:job )?application(?: form)?\b|\bs(?:ubmit|end) (?:your )?application(?:\s+now)?\b)/i;
@@ -967,7 +974,102 @@ async def wait_for_authentication_or_application_fields(
     return False, fields
 
 
-async def open_application_form(page: Page) -> Page:
+async def _action_locator(page: Page, label: str):
+    locator = page.get_by_role(
+        "button",
+        name=re.compile(re.escape(label), re.I),
+    ).first
+    if await locator.count() == 0:
+        locator = page.get_by_role(
+            "link",
+            name=re.compile(re.escape(label), re.I),
+        ).first
+    if await locator.count() == 0:
+        locator = page.get_by_text(label, exact=False).first
+    return locator
+
+
+async def _set_resume_file(page: Page, resume_path: str) -> bool:
+    if not resume_path:
+        return False
+    file_inputs = page.locator('input[type="file"]')
+    count = await file_inputs.count()
+    for index in range(count):
+        locator = file_inputs.nth(index)
+        attributes = " ".join(
+            filter(
+                None,
+                [
+                    await locator.get_attribute("name"),
+                    await locator.get_attribute("id"),
+                    await locator.get_attribute("accept"),
+                    await locator.evaluate(
+                        "element => [...(element.labels || [])]"
+                        ".map(label => label.innerText).join(' ')"
+                    ),
+                ],
+            )
+        )
+        if re.search(r"\b(?:resume|cv|curriculum vitae|document|file)\b", attributes, re.I):
+            await locator.set_input_files(resume_path)
+            return True
+    if count:
+        await file_inputs.first.set_input_files(resume_path)
+        return True
+    return False
+
+
+async def _click_autofill_resume(
+    page: Page,
+    label: str,
+    resume_path: str,
+) -> bool:
+    locator = await _action_locator(page, label)
+    if not await locator.count() or not await locator.is_visible():
+        return False
+
+    clicked = False
+    if resume_path:
+        try:
+            async with page.expect_file_chooser(timeout=5000) as chooser_info:
+                await locator.click(timeout=5000)
+                clicked = True
+            chooser = await chooser_info.value
+            await chooser.set_files(resume_path)
+            await page.wait_for_timeout(500)
+            return True
+        except PlaywrightTimeoutError:
+            pass
+        except PlaywrightError:
+            pass
+
+    if not clicked:
+        try:
+            await locator.click(timeout=5000)
+        except PlaywrightError:
+            return False
+    await page.wait_for_timeout(500)
+    if resume_path:
+        return await _set_resume_file(page, resume_path)
+    return True
+
+
+async def _click_sign_in_with_email(page: Page, label: str) -> bool:
+    locator = await _action_locator(page, label)
+    if not await locator.count() or not await locator.is_visible():
+        return False
+    try:
+        await locator.click(timeout=5000)
+        await page.wait_for_timeout(750)
+        return True
+    except PlaywrightError:
+        return False
+
+
+async def open_application_form(
+    page: Page,
+    resume_path: str = "",
+) -> Page:
     try:
         for _ in range(2):
             body_text = (await page.locator("body").inner_text(timeout=1500)).strip()
@@ -1000,18 +1102,22 @@ async def open_application_form(page: Page) -> Page:
 
     async def find_vision_actions() -> list[dict]:
         screenshot = await page.screenshot(full_page=True)
-        return await find_page_actions_with_vision(screenshot)
+        return await find_page_actions_with_openai_vision(screenshot)
 
     try:
         dom_action = await page.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
-        if dom_action:
+        body_text = await page.locator("body").inner_text(timeout=1500)
+        priority_action_visible = bool(
+            PRIORITY_PAGE_ACTION_PATTERN.search(body_text)
+        )
+        if dom_action and not priority_action_visible:
             actions = []
         else:
             actions = await asyncio.wait_for(
                 find_vision_actions(),
                 timeout=PAGE_ACTION_VISION_TIMEOUT_SECONDS,
             )
-    except (LocalLLMError, asyncio.TimeoutError):
+    except (OpenAIError, asyncio.TimeoutError, PlaywrightError):
         actions = []
 
     for action in actions:
@@ -1031,6 +1137,16 @@ async def open_application_form(page: Page) -> Page:
                     await page.wait_for_timeout(300)
             except PlaywrightError:
                 pass
+
+        elif action["action"] == "autofill_resume":
+            await _click_autofill_resume(
+                page,
+                action["label"],
+                resume_path,
+            )
+
+        elif action["action"] == "sign_in_with_email":
+            await _click_sign_in_with_email(page, action["label"])
         elif action["action"] == "close_chatbot":
             try:
                 locator = page.get_by_role(
