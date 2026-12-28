@@ -146,7 +146,17 @@ async def has_authentication_gate(page: Page) -> bool:
     deadline = time.monotonic() + 10
     while not page.is_closed():
         try:
-            return await page.evaluate(script)
+            for frame in list(page.frames):
+                if frame.is_detached():
+                    continue
+                try:
+                    if await frame.evaluate(script):
+                        return True
+                except PlaywrightError as error:
+                    if frame.is_detached() or _is_navigation_race(error):
+                        continue
+                    raise
+            return False
         except PlaywrightError as error:
             if page.is_closed() and _is_page_closed_error(error):
                 return False
@@ -614,7 +624,7 @@ async def fill_generic_registration_fields(
     except PlaywrightError:
         pass
 
-    return filled_email, filled_name or filled_password, consented
+    return filled_email, filled_password, consented
 
 
 async def has_login_failure(page: Page) -> bool:

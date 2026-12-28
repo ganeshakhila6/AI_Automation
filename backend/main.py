@@ -1995,19 +1995,7 @@ async def _run_application(aid:str):
                         }},
                     )
                     if await click_account_creation_action(current_page):
-                        await fill_portal_credentials(
-                            current_page,
-                            email,
-                            password,
-                        )
-                        await click_authentication_submit(
-                            current_page,
-                            registration=True,
-                        )
-                        await current_page.wait_for_timeout(1500)
-
-                if not current_page.is_closed() and await has_authentication_gate(current_page):
-                    if not signup_attempted and await click_account_creation_action(current_page):
+                        current_page = await select_live_application_page(current_page)
                         await fill_generic_registration_fields(
                             current_page,
                             email,
@@ -2015,10 +2003,20 @@ async def _run_application(aid:str):
                             str(resume_profile.get("full_name") or "").strip(),
                             str(resume_profile.get("date_of_birth") or "").strip(),
                         )
-                        await click_authentication_submit(
+                        await submit_registration_form(current_page)
+                        await current_page.wait_for_timeout(1500)
+
+                if not current_page.is_closed() and await has_authentication_gate(current_page):
+                    if not signup_attempted and await click_account_creation_action(current_page):
+                        current_page = await select_live_application_page(current_page)
+                        await fill_generic_registration_fields(
                             current_page,
-                            registration=True,
+                            email,
+                            password,
+                            str(resume_profile.get("full_name") or "").strip(),
+                            str(resume_profile.get("date_of_birth") or "").strip(),
                         )
+                        await submit_registration_form(current_page)
                         await current_page.wait_for_timeout(1500)
 
                 if password_filled:
@@ -2084,6 +2082,7 @@ async def _run_application(aid:str):
             return True, current_fields
 
         authentication_complete, fields = await continue_after_login_check(page)
+        page = await select_live_application_page(page)
         if not authentication_complete:
             return
         await db.applications.update_one(
