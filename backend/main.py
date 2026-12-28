@@ -1385,6 +1385,7 @@ async def _run_application(aid:str):
                 args=[
                     "--disable-dev-shm-usage",
                     "--disable-blink-features=AutomationControlled",
+                    *([] if settings.playwright_headless else ["--start-maximized"]),
                 ],
             )
         except Exception as error:
@@ -1396,7 +1397,7 @@ async def _run_application(aid:str):
             accept_downloads=True,
             locale="en-US",
             timezone_id="Asia/Kolkata",
-            viewport={"width":1280, "height":900},
+            viewport=None,
         )
 
         async def guard_navigation(route, request):
@@ -2057,18 +2058,6 @@ async def _run_application(aid:str):
                     }},
                 )
                 return False, []
-            if current_page.url.rstrip("/") != a["job_url"].rstrip("/"):
-                try:
-                    await current_page.goto(
-                        a["job_url"],
-                        wait_until="domcontentloaded",
-                        timeout=15000,
-                    )
-                except PlaywrightError as error:
-                    logger.warning(
-                        "Could not return to the original Wavelyt job URL after login: %s",
-                        error,
-                    )
             if not await wait_for_manual_cookie_consent(current_page):
                 return False, []
             await dismiss_optional_save_progress_modal(current_page)
