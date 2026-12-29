@@ -800,7 +800,7 @@ async def find_live_page_actions(
                         "delete, cancel, or protected-choice controls. "
                         "Return JSON: "
                         '{"actions":[{"action":"open_application|click_safe|'
-                        'upload_resume|login|accept_cookies|close_modal","label":"exact visible label"}]}. '
+                        'upload_resume|login|accept_cookies|close_modal|close_chatbot","label":"exact visible label"}]}. '
                         "For an unknown button or link, use action click_safe. "
                         "Choose a visible control that advances the application process."
                     ),
@@ -841,6 +841,7 @@ async def find_live_page_actions(
         "login",
         "accept_cookies",
         "close_modal",
+        "close_chatbot",
     }
     actions = []
     for item in decoded["actions"]:

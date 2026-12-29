@@ -49,6 +49,7 @@ from backend.browser.form_inspector import (
     wait_for_application_fields,
     wait_for_cookie_consent,
     handle_live_page_actions,
+    dismiss_chatbot_widget,
 )
 from backend.browser.portal_detector import detect
 from backend.services.resume_parser import (
@@ -1398,6 +1399,24 @@ async def _run_application(aid:str):
             locale="en-US",
             timezone_id="Asia/Kolkata",
             viewport=None,
+        )
+        await context.add_init_script(
+            """(() => {
+                const selectors = [
+                    '#PhenomChatbotMain', '#PhenomChatbotWidgetWindow',
+                    '[id*="chatbot" i]', '[class*="chatbot" i]',
+                    '[aria-label*="chatbot" i]', '[title*="chatbot" i]',
+                    'iframe[src*="chat" i]', 'iframe[title*="chat" i]',
+                    '[id*="messenger" i]', '[class*="messenger" i]'
+                ].join(',');
+                const removeWidgets = () => {
+                    document.querySelectorAll(selectors).forEach(node => {
+                        if (node !== document.body && node !== document.documentElement) node.remove();
+                    });
+                };
+                removeWidgets();
+                new MutationObserver(removeWidgets).observe(document, {childList:true, subtree:true});
+            })();"""
         )
 
         async def guard_navigation(route, request):

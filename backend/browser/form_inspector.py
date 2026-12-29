@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 from urllib.parse import urljoin
@@ -14,6 +15,8 @@ from backend.services.field_mapper import (
     find_page_actions_with_vision,
     find_live_page_actions,
 )
+
+logger = logging.getLogger(__name__)
 
 NON_APPLICATION_FIELD = re.compile(
     r"\b(search|keyword|filter|newsletter|subscribe|login|sign in)\b",
@@ -87,6 +90,8 @@ async def inspect(page: Page) -> list[dict]:
     )
     return await page.locator(selector).evaluate_all(
         "els => els.map((e,i) => ({"
+        "chat_widget:!!e.closest('#PhenomChatbotMain,#PhenomChatbotWidgetWindow,[id*=chatbot i],[class*=chatbot i],[aria-label*=chatbot i],"
+        "[id*=messenger i],[class*=messenger i]'),"
         "index:i, tag:e.tagName.toLowerCase(), type:e.type||'', "
         "name:e.name||'', placeholder:e.placeholder||'', "
         "pattern:e.getAttribute('pattern')||'', maxlength:e.maxLength>0?e.maxLength:null, "
@@ -108,8 +113,49 @@ async def inspect(page: Page) -> list[dict]:
         "kind:e.type==='file'?'resume_upload':"
         "(e.getAttribute('role')==='combobox'||e.getAttribute('aria-haspopup')==='listbox')?"
         "'custom_dropdown':'field'"
-        "}))"
+        "})).filter(field => !field.chat_widget)"
     )
+
+
+async def dismiss_chatbot_widget(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    script = """() => {
+      const selectors = [
+        '#PhenomChatbotMain', '#PhenomChatbotWidgetWindow',
+        '[id*="chatbot" i]', '[class*="chatbot" i]',
+        '[aria-label*="chatbot" i]', '[title*="chatbot" i]',
+        'iframe[src*="chat" i]', 'iframe[title*="chat" i]',
+        '[id*="messenger" i]', '[class*="messenger" i]'
+      ].join(',');
+      let removed = false;
+      for (const node of document.querySelectorAll(selectors)) {
+        if (node === document.body || node === document.documentElement) continue;
+        node.remove();
+        removed = true;
+      }
+      return removed;
+    }"""
+    removed = False
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            close_button = frame.locator(
+                '#PhenomChatbotWindowHeaderCloseButton, '
+                'button[aria-label*="close chatbot" i], '
+                'button[title*="close chatbot" i]'
+            ).first
+            if await close_button.count() and await close_button.is_visible():
+                await close_button.click(timeout=1500)
+                removed = True
+            removed = await frame.evaluate(script) or removed
+        except PlaywrightError as error:
+            if page.is_closed() and _is_page_closed_error(error):
+                return removed
+            if not _is_navigation_race(error):
+                logger.debug("Could not dismiss chatbot widget: %s", error)
+    return removed
 
 
 async def has_authentication_gate(page: Page) -> bool:
@@ -1087,6 +1133,7 @@ async def wait_for_authentication_or_application_fields(
 async def handle_live_page_actions(page: Page) -> bool:
     if page.is_closed():
         return False
+    await dismiss_chatbot_widget(page)
     try:
         screenshot = await page.screenshot(full_page=True)
         visible_text = await page.locator("body").inner_text(timeout=1500)
@@ -1112,7 +1159,11 @@ async def handle_live_page_actions(page: Page) -> bool:
             "accept_cookies",
             "close_modal",
             "upload_resume",
+            "close_chatbot",
         }:
+            continue
+        if action_name == "close_chatbot":
+            progress = await dismiss_chatbot_widget(page) or progress
             continue
         if final_control_pattern.search(label):
             continue
@@ -1201,18 +1252,7 @@ async def open_application_form(page: Page) -> Page:
 
     # Always begin a job-page run with consent/chatbot discovery, in that order.
     await accept_cookie_consent(page)
-    try:
-        await page.evaluate(
-            """() => {
-                for (const element of document.querySelectorAll(
-                    'iframe[id*="chatbot" i], [id*="chatbot" i], [class*="chatbot" i]'
-                )) {
-                    element.remove();
-                }
-            }"""
-        )
-    except PlaywrightError:
-        pass
+    await dismiss_chatbot_widget(page)
 
     async def find_vision_actions() -> list[dict]:
         screenshot = await page.screenshot(full_page=True)
