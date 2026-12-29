@@ -28,11 +28,21 @@ FIELD_SELECTOR = (
 )
 
 
+def _field_locator(page: Page, field: dict):
+    frames = list(page.frames)
+    frame_index = field.get("frame_index", 0)
+    if frame_index < 0 or frame_index >= len(frames):
+        return page.locator(FIELD_SELECTOR).nth(field.get("locator_index", field["index"]))
+    return frames[frame_index].locator(FIELD_SELECTOR).nth(
+        field.get("locator_index", field["index"])
+    )
+
+
 async def _custom_dropdown_options(page: Page, locator) -> list[dict]:
     try:
         await locator.click(timeout=3000)
         await page.wait_for_timeout(150)
-        options = await page.evaluate(
+        options = await locator.evaluate(
             """() => [...document.querySelectorAll(
                 '[role="option"], [role="menuitem"], .MuiMenuItem-root'
             )].filter(el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length))
@@ -41,7 +51,7 @@ async def _custom_dropdown_options(page: Page, locator) -> list[dict]:
                 value:el.getAttribute('data-value') || el.getAttribute('value') || ''
             })).filter(option => option.label)"""
         )
-        await page.keyboard.press("Escape")
+        await locator.press("Escape")
         return options
     except PlaywrightError as error:
         logger.warning("Could not inspect custom dropdown options: %s", error)
@@ -344,10 +354,14 @@ async def _select_native_option_reliably(
 
 async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
     filled = []
-    radios = page.locator('input[type="radio"]')
-    count = await radios.count()
-    for index in range(count):
-        locator = radios.nth(index)
+    radio_controls = []
+    for frame_index, frame in enumerate(list(page.frames)):
+        radios = frame.locator('input[type="radio"]')
+        radio_controls.extend(
+            (frame_index, index, radios.nth(index))
+            for index in range(await radios.count())
+        )
+    for frame_index, index, locator in radio_controls:
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
         try:
@@ -409,7 +423,7 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
             radio_field = {"label": label, "name": ""}
             _learn_field_answer(radio_field, answer, profile)
             filled.append({
-                "index": -1 - index,
+                "index": -1 - frame_index * 100000 - index,
                 "label": label,
                 "name": "",
                 "value": answer,
@@ -644,7 +658,7 @@ async def fill_safe(
             answer = country_code_answer
         if not isinstance(answer, str) or not answer.strip():
             continue
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
         try:
@@ -687,7 +701,7 @@ async def fill_safe(
             continue
         if field.get("kind") != "custom_dropdown":
             continue
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if await locator.is_visible() and await locator.is_enabled():
             field["options"] = await _custom_dropdown_options(page, locator)
 
@@ -764,7 +778,7 @@ async def fill_safe(
         ):
             answer = _format_phone(answer, field)
 
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
         if field.get("kind") != "custom_dropdown" and (await locator.input_value()).strip():
@@ -776,7 +790,10 @@ async def fill_safe(
                 continue
             try:
                 await locator.click(timeout=3000)
-                option_locator = page.locator(
+                frame_index = field.get("frame_index", 0)
+                frames = list(page.frames)
+                frame = frames[frame_index] if frame_index < len(frames) else page.main_frame
+                option_locator = frame.locator(
                     '[role="option"], [role="menuitem"], .MuiMenuItem-root'
                 ).filter(has_text=option["label"])
                 if await option_locator.count():
@@ -819,13 +836,13 @@ async def fill_safe(
             "keys": _field_cache_keys(field),
         })
 
-    await _repair_invalid_fields(page, fields, answers, profile)
+    if all(field.get("frame_index", 0) == 0 for field in fields):
+        await _repair_invalid_fields(page, fields, answers, profile)
     return filled
 
 
 async def page_is_valid(page: Page) -> tuple[bool, list[str]]:
-    invalid = await page.evaluate(
-        """() => [...document.querySelectorAll(
+    script = """() => [...document.querySelectorAll(
           'input:not([type=hidden]):not([type=submit]):not([type=button]):not([disabled]),'
           + 'textarea:not([disabled]),select:not([disabled]),[role="combobox"]:not([disabled])'
         )].filter(el => {
@@ -838,7 +855,15 @@ async def page_is_valid(page: Page) -> tuple[bool, list[str]]:
           return visible && (requiredEmpty || roleRequiredEmpty || el.matches(':invalid'));
         }).map(el => (el.labels?.[0]?.innerText || el.getAttribute('aria-label')
           || el.name || el.id || el.placeholder || 'Unnamed field').replace(/\\s+/g,' ').trim())"""
-    )
+    invalid = []
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            invalid.extend(await frame.evaluate(script))
+        except PlaywrightError as error:
+            if not frame.is_detached():
+                logger.debug("Could not validate a portal frame: %s", error)
     return not invalid, invalid
 
 
@@ -871,33 +896,38 @@ async def advance_if_page_valid(page: Page) -> bool:
       return true;
     }"""
 
-    try:
-        advanced = await page.evaluate(script)
-    except PlaywrightError as error:
-        logger.warning("Could not inspect Next/Continue controls: %s", error)
-        return False
-    if advanced:
-        await page.wait_for_timeout(750)
-        return True
-
-    next_button = page.get_by_role(
-        "button",
-        name=re.compile(r".*(next|continue|proceed|save.*continue|review).*", re.I),
-    )
-    if await next_button.count():
-        for index in range(await next_button.count()):
-            locator = next_button.nth(index)
-            try:
-                label = (
-                    await locator.inner_text()
-                    or await locator.get_attribute("aria-label")
-                    or ""
-                )
-                if re.search(r"\b(?:submit|send application|apply now|finish)\b", label, re.I):
-                    continue
-                await locator.click(timeout=5000)
-                await page.wait_for_timeout(750)
-                return True
-            except PlaywrightError:
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            advanced = await frame.evaluate(script)
+        except PlaywrightError as error:
+            if frame.is_detached():
                 continue
+            logger.warning("Could not inspect Next/Continue controls: %s", error)
+            advanced = False
+        if advanced:
+            await page.wait_for_timeout(750)
+            return True
+
+        next_button = frame.get_by_role(
+            "button",
+            name=re.compile(r".*(next|continue|proceed|save.*continue|review).*", re.I),
+        )
+        if await next_button.count():
+            for index in range(await next_button.count()):
+                locator = next_button.nth(index)
+                try:
+                    label = (
+                        await locator.inner_text()
+                        or await locator.get_attribute("aria-label")
+                        or ""
+                    )
+                    if re.search(r"\b(?:submit|send application|apply now|finish)\b", label, re.I):
+                        continue
+                    await locator.click(timeout=5000)
+                    await page.wait_for_timeout(750)
+                    return True
+                except PlaywrightError:
+                    continue
     return False

@@ -47,8 +47,6 @@ from backend.browser.form_inspector import (
     wait_for_authentication_or_application_fields,
     submit_one_time_code,
     wait_for_application_fields,
-    wait_for_cookie_consent,
-    handle_live_page_actions,
     dismiss_chatbot_widget,
 )
 from backend.browser.portal_detector import detect
@@ -1513,20 +1511,14 @@ async def _run_application(aid:str):
             await db.applications.update_one(
                 {"application_id": aid},
                 {"$set": {
-                    "application_status": "Waiting for manual consent",
+                    "application_status": "Blocked by cookie consent",
                     "error_details": (
-                        "Automatic cookie consent was unavailable or blocked. "
-                        "Choose an option in the Playwright window. "
-                        "Automation will continue when the cookie banner closes."
+                        "The portal did not expose a cookie choice that could be "
+                        "accepted automatically. Automation stopped at this gate."
                     ),
                     "updated_at": datetime.now(timezone.utc),
                 }},
             )
-            if not current_page.is_closed():
-                await current_page.bring_to_front()
-            if await wait_for_cookie_consent(current_page):
-                return True
-            await mark_page_closed("cookie consent")
             return False
 
         async def open_application_page(current_page: Page) -> Page | None:
@@ -2104,122 +2096,100 @@ async def _run_application(aid:str):
         try:
             filled = []
             llm_message = ""
-            verification_link_open_attempted = False
+            fields = []
+            observed_fields = {}
+            visited_page_states = set()
+            stop_reason = ""
+            max_page_steps = 24
 
-            # Process this application page once; repeated passes reopened portal UI.
-            if page.is_closed():
-                await mark_page_closed("application workflow")
-                return
-
-            live_page = await select_live_application_page(page)
-            if live_page is not page:
-                page = live_page
-                await page.bring_to_front()
+            for page_pass in range(max_page_steps):
                 await db.applications.update_one(
                     {"application_id": aid},
                     {"$set": {
-                        "application_status": "Following application redirect",
+                        "application_status": f"Filling application page {page_pass + 1}",
                         "updated_at": datetime.now(timezone.utc),
                     }},
                 )
+                if page.is_closed():
+                    await mark_page_closed("application workflow")
+                    return
 
-            await wait_for_manual_cookie_consent(page)
-            await dismiss_optional_save_progress_modal(page)
-            await accept_data_privacy_agreement(page)
-            if await has_authentication_gate(page):
-                registration_password = (
-                    extract_portal_password(resume_profile, candidate_source_text)
-                    or default_password(str(resume_profile.get("first_name") or ""))
-                )
-                email_filled, password_filled, _ = await fill_generic_registration_fields(
-                    page,
-                    str(resume_profile.get("email") or "").strip(),
-                    registration_password,
-                    str(resume_profile.get("full_name") or "").strip(),
-                    str(resume_profile.get("date_of_birth") or "").strip(),
-                )
-                if not verification_link_open_attempted:
-                    try:
-                        verification_text = await page.locator("body").inner_text(
-                            timeout=1500
-                        )
-                    except PlaywrightError:
-                        verification_text = ""
-                    if re.search(
-                        r"an email has been sent|verify your account|verification email",
-                        verification_text,
-                        re.I,
-                    ):
-                        verification_link_open_attempted = True
-                        verification_url, verification_message = (
-                            await wait_for_candidate_verification_link(page)
-                        )
-                        if verification_url:
-                            await page.goto(
-                                verification_url,
-                                wait_until="domcontentloaded",
-                                timeout=30000,
-                            )
-                            await page.wait_for_timeout(1500)
-                        elif verification_message:
-                            await db.applications.update_one(
-                                {"application_id": aid},
-                                {"$set": {
-                                    "application_status": "Awaiting email verification",
-                                    "error_details": verification_message,
-                                    "updated_at": datetime.now(timezone.utc),
-                                }},
-                            )
-                if email_filled or password_filled:
-                    submitted_registration = await submit_registration_form(page)
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": (
-                                "Completing account registration"
-                                if submitted_registration
-                                else "Completing login automatically"
-                            ),
-                            "error_details": (
-                                "The Create Account or Sign In form was found and "
-                                "its visible credential fields were filled automatically."
-                                + (
-                                    " The registration form was submitted."
-                                    if submitted_registration
-                                    else ""
-                                )
-                            ),
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
-                    )
-                    await page.wait_for_timeout(750)
-
-            resume_uploaded = await upload_resume(
-                page,
-                resume_path=str(resume_path),
-                resume_bytes=resume_bytes,
-                resume_filename=resume_filename,
-            )
-            if resume_uploaded:
-                await db.applications.update_one(
-                    {"application_id": aid},
-                    {"$set": {
-                        "application_status": "Uploading resume",
-                        "updated_at": datetime.now(timezone.utc),
-                    }},
-                )
-                await page.wait_for_timeout(1500)
-
-            live_action_taken = await handle_live_page_actions(page)
-            if live_action_taken:
-                await page.wait_for_timeout(1500)
                 live_page = await select_live_application_page(page)
                 if live_page is not page:
                     page = live_page
                     await page.bring_to_front()
 
-            fields = await wait_for_application_fields(page, timeout_ms=2500)
-            if has_application_fields(fields):
+                await dismiss_chatbot_widget(page)
+                if not await wait_for_manual_cookie_consent(page):
+                    stop_reason = "The portal is blocked by a cookie consent gate."
+                    break
+                await dismiss_optional_save_progress_modal(page)
+                await accept_data_privacy_agreement(page)
+
+                if await has_authentication_gate(page):
+                    authentication_complete, auth_fields = await continue_after_login_check(page)
+                    page = await select_live_application_page(page)
+                    if not authentication_complete:
+                        stop_reason = "Portal sign-in or verification could not be completed automatically."
+                        break
+                    if auth_fields:
+                        fields = auth_fields
+
+                resume_uploaded = await upload_resume(
+                    page,
+                    resume_path=str(resume_path),
+                    resume_bytes=resume_bytes,
+                    resume_filename=resume_filename,
+                )
+                if resume_uploaded:
+                    await db.applications.update_one(
+                        {"application_id": aid},
+                        {"$set": {
+                            "application_status": "Uploading resume",
+                            "updated_at": datetime.now(timezone.utc),
+                        }},
+                    )
+                    await page.wait_for_timeout(1000)
+
+                fields = await wait_for_application_fields(page, timeout_ms=3000)
+                body_text = ""
+                try:
+                    body_text = await page.locator("body").inner_text(timeout=1500)
+                    title = await page.title()
+                except PlaywrightError:
+                    title = ""
+                field_signature = tuple(
+                    (
+                        str(item.get("name") or ""),
+                        str(item.get("label") or ""),
+                        str(item.get("type") or item.get("tag") or ""),
+                        str(item.get("context") or ""),
+                    )
+                    for item in fields
+                )
+                page_state = hashlib.sha256(
+                    repr((page.url, title, " ".join(body_text.split())[:1200], field_signature)).encode("utf-8")
+                ).hexdigest()
+                if page_state in visited_page_states:
+                    stop_reason = "Automation stopped because the portal returned to an already processed page state."
+                    break
+                visited_page_states.add(page_state)
+                for item in fields:
+                    key = (page_state, item.get("name", ""), item.get("label", ""))
+                    observed_fields[key] = item
+
+                if not has_application_fields(fields):
+                    opened_page = await open_application_page(page)
+                    if opened_page is not None:
+                        old_url = page.url
+                        page = opened_page
+                        if page.url != old_url or has_application_fields(
+                            await wait_for_application_fields(page, timeout_ms=1500)
+                        ):
+                            continue
+                    stop_reason = "No further application form page or safe application action was found."
+                    break
+
                 page_filled = await fill_safe(
                     page,
                     fields,
@@ -2233,22 +2203,21 @@ async def _run_application(aid:str):
                     filled.extend(page_filled)
 
                 advanced = await advance_if_page_valid(page)
-                if advanced:
-                    advanced_pages += 1
-                    await page.wait_for_timeout(1500)
+                if not advanced:
+                    stop_reason = "The current page is filled; no validated Next or Continue action is available."
+                    break
+
+                advanced_pages += 1
+                await page.wait_for_timeout(1200)
+                page = await select_live_application_page(page)
             else:
-                opened_page = await open_application_page(page)
-                if opened_page is not None:
-                    page = opened_page
-                    fields = await wait_for_application_fields(
-                        page,
-                        timeout_ms=4000,
-                    )
+                stop_reason = f"Automation reached its {max_page_steps}-page safety limit."
 
 
         except LLMError as error:
             filled = []
             llm_message = f" OpenAI unavailable: {error}"
+        fields = list(observed_fields.values())
         application_answer_cache = resume_profile.get("_application_answers")
         if isinstance(application_answer_cache, dict) and application_answer_cache:
             await db.candidates.update_one(
@@ -2311,6 +2280,8 @@ async def _run_application(aid:str):
             if authentication_remaining or not filled
             else "Ready for review"
         )
+        if stop_reason.startswith("The portal is blocked by a cookie consent gate"):
+            status = "Requires manual intervention"
         if authentication_remaining:
             details = (
                 "The portal authentication or Create Account page remains open. "
@@ -2318,22 +2289,28 @@ async def _run_application(aid:str):
                 "but the page still requires manual verification or account completion. "
                 "Nothing was submitted."
             )
+        elif stop_reason.startswith("The portal is blocked by a cookie consent gate"):
+            details = stop_reason + " Nothing was submitted."
         elif not has_application_fields(fields):
             details = (
                 "The job page opened, but no application fields appeared after checking "
-                "for an Apply link. Open the application form manually. Nothing was submitted."
+                "for an Apply link. "
+                + (stop_reason + " " if stop_reason else "")
+                + "Nothing was submitted."
             )
         elif filled:
             details = (
                 f"Found {len(fields)} fields and filled {len(filled)} with matching resume "
-                f"facts. Page validation completed"
+                f"facts across {len(visited_page_states)} page state(s). Page validation completed"
                 + (f" and {advanced_pages} validated Next/Continue step(s) were opened." if advanced_pages else "; Next/Continue was not activated.")
+                + (f" {stop_reason}" if stop_reason else "")
                 + f" Review the form; nothing was submitted.{llm_message}"
             )
         else:
             details = (
                 f"Found {len(fields)} fields, but none had a verified resume match. "
-                f"Complete the remaining fields manually; nothing was submitted.{llm_message}"
+                + (stop_reason + " " if stop_reason else "")
+                + f"Nothing was submitted.{llm_message}"
             )
         await db.applications.update_one(
             {"application_id": aid},

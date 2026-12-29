@@ -88,7 +88,7 @@ async def inspect(page: Page) -> list[dict]:
         "input[type=file]:not([disabled]), select:not([disabled]), [role=combobox]:not([disabled]), "
         "[aria-haspopup=listbox]:not([disabled])"
     )
-    return await page.locator(selector).evaluate_all(
+    script = (
         "els => els.map((e,i) => ({"
         "chat_widget:!!e.closest('#PhenomChatbotMain,#PhenomChatbotWidgetWindow,[id*=chatbot i],[class*=chatbot i],[aria-label*=chatbot i],"
         "[id*=messenger i],[class*=messenger i]'),"
@@ -115,6 +115,22 @@ async def inspect(page: Page) -> list[dict]:
         "'custom_dropdown':'field'"
         "})).filter(field => !field.chat_widget)"
     )
+    inspected = []
+    for frame_index, frame in enumerate(list(page.frames)):
+        if frame.is_detached():
+            continue
+        try:
+            frame_fields = await frame.locator(selector).evaluate_all(script)
+        except PlaywrightError as error:
+            if frame.is_detached() or _is_navigation_race(error):
+                continue
+            raise
+        for field in frame_fields:
+            field["frame_index"] = frame_index
+            field["locator_index"] = field["index"]
+            field["index"] = len(inspected)
+        inspected.extend(frame_fields)
+    return inspected
 
 
 async def dismiss_chatbot_widget(page: Page) -> bool:
