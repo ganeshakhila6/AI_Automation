@@ -1,7 +1,7 @@
 import asyncio
 import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from fastapi import HTTPException
 from playwright.async_api import Error as PlaywrightError
@@ -13,6 +13,7 @@ from backend.services.field_mapper import (
     OpenAIError,
     find_page_actions_with_openai_vision,
 )
+from backend.services.browser_controller import run_open_application_controller
 
 NON_APPLICATION_FIELD = re.compile(
     r"\b(search|keyword|filter|newsletter|subscribe|login|sign in)\b",
@@ -100,12 +101,27 @@ async def inspect(page: Page) -> list[dict]:
         "context:(() => {const ids=(e.getAttribute('aria-describedby')||'').split(/\\s+/);"
         "const described=ids.map(id=>document.getElementById(id)?.innerText||'').filter(Boolean);"
         "const legend=e.closest('fieldset')?.querySelector('legend')?.innerText||'';"
-        "return [legend,...described].join(' ').trim().slice(0,500);})(), "
+        "const row=e.closest('.row,[class*=\"form-group\" i],[class*=\"field\" i]');"
+        "const rowText=row?.innerText||'';"
+        "let node=e;let ancestorLabel='';"
+        "for(let depth=0;node&&node.tagName!=='FORM'&&depth<8;depth++,node=node.parentElement){"
+        "const label=node.matches('label') ? node : node.querySelector('label');"
+        "const labelText=label?.innerText||'';"
+        "if(labelText.trim()){ancestorLabel=labelText.trim();break;}"
+        "}"
+        "return [legend,...described,rowText,ancestorLabel].join(' ').trim().slice(0,500);})(), "
         "label:(() => {let text='';if(e.labels?.[0]){const clone=e.labels[0].cloneNode(true);"
         "clone.querySelectorAll('input,textarea,select').forEach(c=>c.remove());"
         "text=clone.innerText||'';}const labelledBy=(e.getAttribute('aria-labelledby')||'')"
         ".split(/\\s+/).map(id=>document.getElementById(id)?.innerText||'').filter(Boolean).join(' ');"
+        "let node=e;let ancestorLabel='';"
+        "for(let depth=0;node&&node.tagName!=='FORM'&&depth<8;depth++,node=node.parentElement){"
+        "const label=node.matches('label') ? node : node.querySelector('label');"
+        "const labelText=label?.innerText||'';"
+        "if(labelText.trim()){ancestorLabel=labelText.trim();break;}"
+        "}"
         "return (text||labelledBy||e.getAttribute('aria-label')||"
+        "ancestorLabel||"
         "e.getAttribute('placeholder')||e.name||e.id||'').trim();})(), "
         "visible:!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length), "
         "required:!!e.required, options:e.tagName==='SELECT'?"
@@ -263,14 +279,29 @@ async def has_cookie_consent_banner(page: Page) -> bool:
         return False
     script = """() => {
       const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-      const acceptRejectAll = /^(?:accept|reject|allow)\\s+all(?:\\s+cookies)?$/i;
+      const consentContainer = el => {
+        let node = el;
+        while (node) {
+          const marker = `${node.id || ''} ${node.className || ''}`;
+          if (/cookie|consent|gdpr|privacy/i.test(marker)) return true;
+          node = node.parentElement;
+        }
+        return false;
+      };
+      const action = /^(?:accept|reject|allow)(?:\\s+all)?(?:\\s+cookies)?$|^i\\s+agree$|^agree$|^got\\s+it$/i;
       return [...document.querySelectorAll(
         'button, [role="button"], a, input[type="button"], input[type="submit"]'
-      )].filter(visible).some(el => [
-        el.getAttribute('aria-label'),
-        el.innerText,
-        el.value
-      ].filter(Boolean).some(value => acceptRejectAll.test(value.replace(/\\s+/g, ' ').trim())));
+      )].filter(visible).some(el => {
+        const text = [
+          el.getAttribute('aria-label'),
+          el.innerText,
+          el.value
+        ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+        return action.test(text) && (
+          consentContainer(el)
+          || /cookies?|consent|privacy|agree/i.test(text)
+        );
+      });
     }"""
     for frame in page.frames:
         try:
@@ -315,8 +346,14 @@ async def accept_cookie_consent(page: Page) -> bool:
       const priority = [
         /^(?:accept|allow)\\s+all(?:\\s+cookies)?$/i,
         /^accept\\s+(?:all\\s+)?cookies$/i,
+        /^allow\\s+(?:all\\s+)?cookies$/i,
         /^accept$/i,
+        /^allow$/i,
         /^allow\\s+all$/i,
+        /^i\\s+accept(?:\\s+all)?$/i,
+        /^accept\\s+(?:and\\s+)?continue$/i,
+        /^allow\\s+(?:and\\s+)?continue$/i,
+        /^accept\\s+(?:required\\s+)?cookies$/i,
         /^i\\s+agree$/i,
         /^agree$/i,
       ];
@@ -343,6 +380,128 @@ async def accept_cookie_consent(page: Page) -> bool:
             if page.is_closed():
                 return False
     return accepted
+
+
+async def has_navigation_error(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    if page.url.startswith(("chrome-error://", "edge-error://")):
+        return True
+    try:
+        body_text = await page.locator("body").inner_text(timeout=1500)
+    except PlaywrightError:
+        return False
+    return bool(re.search(
+        r"\b(?:this site (?:can't|cannot) be reached|"
+        r"dns_probe_finished_nxdomain|err_name_not_resolved|"
+        r"server dns address could not be found)\b",
+        body_text,
+        re.I,
+    ))
+
+
+async def has_automation_challenge(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    try:
+        body_text = await page.locator("body").inner_text(timeout=1500)
+    except PlaywrightError:
+        return False
+    return bool(re.search(
+        r"\b(?:performing security verification|verify you are human|"
+        r"checking your browser|security challenge|cloudflare|"
+        r"enable javascript and cookies to continue)\b",
+        body_text,
+        re.I,
+    ))
+
+
+async def has_captcha_challenge(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    try:
+        if await page.locator(
+            'iframe[src*="recaptcha" i], iframe[src*="captcha" i], '
+            '[data-sitekey], .g-recaptcha, .h-captcha'
+        ).count():
+            return True
+        body_text = await page.locator("body").inner_text(timeout=1500)
+    except PlaywrightError:
+        return False
+    return bool(re.search(
+        r"\b(?:captcha|recaptcha|human verification|verify that you are human)\b",
+        body_text,
+        re.I,
+    ))
+
+
+async def has_unavailable_job_message(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    try:
+        body_text = await page.locator("body").inner_text(timeout=1500)
+    except PlaywrightError:
+        return False
+    return bool(re.search(
+        r"\b(?:job (?:you are trying to apply for )?has been filled|"
+        r"job (?:that you were looking for )?(?:does not exist|is no longer open|is no longer available)|"
+        r"job that you were looking for (?:either )?does not exist or is no longer open|"
+        r"this job is (?:no longer available|not available)|"
+        r"requisition (?:does not exist|is no longer available))\b",
+        body_text,
+        re.I,
+    ))
+
+
+async def dismiss_chatbot_overlay(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    script = """() => {
+      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const text = el => (
+        el.innerText || el.getAttribute('aria-label') || el.textContent || ''
+      ).replace(/\\s+/g, ' ').trim();
+      const containers = [...document.querySelectorAll(
+        'iframe[id*="chatbot" i], iframe[class*="chatbot" i], '
+        + 'iframe[id*="chat" i], iframe[class*="chat" i], '
+        + 'iframe[id*="intercom" i], iframe[class*="intercom" i], '
+        + 'iframe[id*="drift" i], iframe[class*="drift" i], '
+        + 'iframe[id*="zendesk" i], iframe[class*="zendesk" i], '
+        + 'iframe[id*="tawk" i], iframe[class*="tawk" i], '
+        + '[id*="chatbot" i], [class*="chatbot" i], '
+        + '[id*="livechat" i], [class*="livechat" i], '
+        + '[id*="intercom" i], [class*="intercom" i], '
+        + '[id*="drift" i], [class*="drift" i], '
+        + '[id*="zendesk" i], [class*="zendesk" i], '
+        + '[id*="tawk" i], [class*="tawk" i], '
+        + '[id*="phenomChatbotWrapper" i]'
+      )].filter(visible);
+      let changed = false;
+      for (const container of containers) {
+        const close = [...container.querySelectorAll(
+          'button, [role="button"], a'
+        )].filter(visible).find(el =>
+          /^(?:x|×|close|cancel|dismiss|hide)$/i.test(text(el))
+          || /close|cancel|dismiss/i.test(el.getAttribute('aria-label') || '')
+        );
+        if (close) {
+          close.click();
+          changed = true;
+        } else {
+          container.style.display = 'none';
+          changed = true;
+        }
+      }
+      return changed;
+    }"""
+    dismissed = False
+    for frame in page.frames:
+        try:
+            dismissed = await frame.evaluate(script) or dismissed
+        except PlaywrightError:
+            if page.is_closed():
+                return False
+    return dismissed
 
 
 async def fill_login_email(page: Page, email: str) -> bool:
@@ -375,10 +534,15 @@ async def fill_login_email(page: Page, email: str) -> bool:
                 input_type = (await locator.get_attribute("type") or "").casefold()
                 if input_type != "email" and not AUTHENTICATION_FIELD.search(attributes):
                     continue
-                if (await locator.input_value()).strip():
-                    return False
+                current_value = (await locator.input_value()).strip()
+                if current_value == email:
+                    return True
                 await locator.fill(email)
-                return True
+                await locator.dispatch_event("input")
+                await locator.dispatch_event("change")
+                await locator.dispatch_event("blur")
+                await page.wait_for_timeout(100)
+                return (await locator.input_value()).strip() == email
         except PlaywrightError as error:
             if page.is_closed() and _is_page_closed_error(error):
                 return False
@@ -408,8 +572,6 @@ async def fill_portal_credentials(
     for index in password_indexes:
         locator = password_inputs.nth(index)
         try:
-            if (await locator.input_value()).strip():
-                continue
             await locator.fill(password)
             await locator.dispatch_event("input")
             await locator.dispatch_event("change")
@@ -764,12 +926,12 @@ async def accept_data_privacy_agreement(page: Page) -> bool:
         .filter(visible)
         .map(text)
         .join(' ');
-      if (!/data privacy agreement|paypal privacy statement|privacy agreement/i.test(modalText)) {
+      if (!/data privacy agreement|paypal privacy statement|privacy agreement|privacy policy|privacy notice|terms (?:and|&) (?:conditions|privacy)|consent/i.test(modalText)) {
         return false;
       }
       const agree = [...document.querySelectorAll(
         'button, [role="button"], a, input[type="button"], input[type="submit"]'
-      )].filter(visible).find(el => /^i agree$/i.test(text(el)));
+      )].filter(visible).find(el => /^(?:i\\s+)?(?:agree|accept)(?:\\s+(?:all|continue))?$/i.test(text(el)));
       if (agree) {
         agree.click();
         return true;
@@ -840,7 +1002,7 @@ async def accept_terms_checkboxes(page: Page) -> bool:
         ).replace(/\\s+/g, ' ').trim();
       };
       const termsPattern = /terms|conditions|acknowledge|i agree|i have read|authorization/i;
-      const sensitiveConsentPattern = /privacy|consent|data processing|talent network|applicant notice|opt.?in|marketing|sms/i;
+      const sensitiveConsentPattern = /privacy|consent|data processing|talent network|applicant notice|opt.?in|marketing|sms|cookies/i;
       const voluntaryPattern = /disability|gender|race|ethnicity|veteran|voluntary|self-identification|prefer not/i;
       const controls = [...document.querySelectorAll('input[type="checkbox"]')]
         .filter(visible)
@@ -1066,10 +1228,35 @@ async def _click_sign_in_with_email(page: Page, label: str) -> bool:
         return False
 
 
+async def _scroll_to_bottom(page: Page) -> None:
+    try:
+        await page.evaluate(
+            """async () => {
+              const initialHeight = document.documentElement.scrollHeight;
+              window.scrollTo(0, document.documentElement.scrollHeight);
+              await new Promise(resolve => setTimeout(resolve, 500));
+              if (document.documentElement.scrollHeight > initialHeight) {
+                window.scrollTo(0, document.documentElement.scrollHeight);
+                await new Promise(resolve => setTimeout(resolve, 300));
+              }
+            }"""
+        )
+    except PlaywrightError:
+        pass
+
+
 async def open_application_form(
     page: Page,
     resume_path: str = "",
+    profile: dict | None = None,
+    resume_text: str = "",
 ) -> Page:
+    if await has_navigation_error(page):
+        raise RuntimeError(
+            "The job URL host could not be resolved. Check the URL and DNS."
+        )
+    if await has_automation_challenge(page):
+        return page
     try:
         for _ in range(2):
             body_text = (await page.locator("body").inner_text(timeout=1500)).strip()
@@ -1078,6 +1265,17 @@ async def open_application_form(
             await page.wait_for_timeout(250)
     except PlaywrightError:
         pass
+    if profile is not None:
+        controller_result = await run_open_application_controller(
+            page,
+            resume_path,
+            profile,
+            resume_text,
+            max_steps=3,
+        )
+        if controller_result.status != "controller_unavailable":
+            return controller_result.page
+
     try:
         if has_application_fields(await inspect(page)):
             return page
@@ -1087,20 +1285,10 @@ async def open_application_form(
 
     # Always begin a job-page run with consent/chatbot discovery, in that order.
     await accept_cookie_consent(page)
-    try:
-        await page.evaluate(
-            """() => {
-                for (const element of document.querySelectorAll(
-                    'iframe[id*="chatbot" i], [id*="chatbot" i], [class*="chatbot" i]'
-                )) {
-                    element.remove();
-                }
-            }"""
-        )
-    except PlaywrightError:
-        pass
+    await dismiss_chatbot_overlay(page)
 
     async def find_vision_actions() -> list[dict]:
+        await _scroll_to_bottom(page)
         screenshot = await page.screenshot(full_page=True)
         return await find_page_actions_with_openai_vision(screenshot)
 
@@ -1199,6 +1387,7 @@ async def open_application_form(
                 pass
 
     await accept_cookie_consent(page)
+    await dismiss_chatbot_overlay(page)
     try:
         await page.evaluate(
             """() => {
@@ -1271,11 +1460,22 @@ async def open_application_form(
             'button:not(:disabled), [role="button"]:not([aria-disabled="true"])'
         ).nth(action["index"])
         try:
+            href = await button.get_attribute("href")
+            if href and urlparse(href).scheme in {"http", "https"}:
+                target_url = validate_job_url(urljoin(page.url, href))
+                await page.goto(
+                    target_url,
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                await page.wait_for_timeout(500)
+                continue
+
             popup_task = page.context.wait_for_event("popup", timeout=1000)
             try:
-                await button.evaluate("element => element.click()")
+                await button.click(timeout=5000)
             except PlaywrightError:
-                await button.click(timeout=5000, force=True)
+                await button.evaluate("element => element.click()")
             try:
                 popup = await popup_task
                 await popup.wait_for_load_state("domcontentloaded", timeout=30000)

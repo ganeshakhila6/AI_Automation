@@ -89,6 +89,21 @@ async def upload_resume(page: Page, resume_path: str) -> bool:
                     pass
                 return True
 
+    resume_browse = page.get_by_role("button", name=re.compile(r"^browse$", re.I))
+    if await resume_browse.count():
+        for index in range(await resume_browse.count()):
+            locator = resume_browse.nth(index)
+            try:
+                if not await locator.is_visible():
+                    continue
+                async with page.expect_file_chooser(timeout=3000) as chooser_info:
+                    await locator.click()
+                await (await chooser_info.value).set_files(resume_path)
+                await page.wait_for_timeout(500)
+                return True
+            except PlaywrightError:
+                continue
+
     # Some portals hide the native input; use an associated resume/CV button
     # and attach the file through the resulting file chooser.
     resume_button = page.get_by_role(
@@ -112,6 +127,37 @@ def re_resume_field(attributes: str) -> bool:
 
 def _normalized_option(value: str) -> str:
     return re.sub(r"\W+", " ", value or "", flags=re.UNICODE).strip().casefold()
+
+
+def _profile_answer_for_group(profile: dict, group_context: str) -> str | None:
+    context_terms = {
+        term
+        for term in re.findall(r"[a-z0-9]+", group_context.casefold())
+        if len(term) > 2
+    }
+    ignored_keys = {
+        "full_name", "first_name", "last_name", "email", "phone",
+        "location", "state", "region", "province", "country",
+        "skills", "experience", "education", "projects", "certifications",
+        "linkedin_url", "github_url", "portfolio_url", "website_url",
+        "supporting_document", "supporting_document_text",
+    }
+    candidates = []
+    for key, value in profile.items():
+        if key in ignored_keys or not isinstance(value, str) or not value.strip():
+            continue
+        key_terms = {
+            term
+            for term in re.findall(r"[a-z0-9]+", key.casefold())
+            if len(term) > 2
+        }
+        overlap = len(context_terms & key_terms)
+        if overlap:
+            candidates.append((overlap / max(1, len(key_terms)), overlap, value.strip()))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][2]
 
 
 def _format_phone(value: str, field: dict) -> str:
@@ -257,14 +303,31 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
         except PlaywrightError:
             continue
 
-        description = label.casefold()
+        group_context = await locator.evaluate(
+            """element => {
+                const container = element.closest('[class*="row"]')
+                    || element.closest('fieldset')
+                    || element.parentElement;
+                return (container?.innerText || '').replace(/\\s+/g, ' ').trim();
+            }"""
+        )
+        option_description = label.casefold()
+        description = f"{group_context} {option_description}".casefold()
         answer = None
         disability = profile.get("disability")
         gender = profile.get("gender")
         veteran = profile.get("veteran_status")
         previous_employee = profile.get("previous_employee")
+        notice_period = profile.get("notice_period_days") or profile.get("notice_period")
+        supporting_answer = _profile_answer_for_group(profile, group_context)
 
-        if re.search(r"\bdisability\b", description):
+        if re.search(r"\bnotice period\b", description) and isinstance(notice_period, str):
+            normalized_notice = notice_period.strip().casefold()
+            if re.search(r"\b(?:0|immediate|immediately)\b", normalized_notice):
+                answer = "can join immediately"
+            else:
+                answer = normalized_notice
+        elif re.search(r"\bdisability\b", description):
             if isinstance(disability, str):
                 normalized = disability.strip().casefold()
                 if normalized == "no":
@@ -282,18 +345,79 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
         elif re.search(r"\b(?:previous|former)\b.*\b(?:employee|worked)\b", description):
             if isinstance(previous_employee, str):
                 answer = previous_employee.strip().casefold()
+        elif supporting_answer:
+            answer = supporting_answer
 
         if not answer:
             continue
         normalized_answer = _normalized_option(answer)
+        normalized_option = _normalized_option(option_description)
         if (
-            normalized_answer not in _normalized_option(description)
+            normalized_answer not in normalized_option
             and not all(
-                term in _normalized_option(description)
+                term in normalized_option
                 for term in re.findall(r"[a-z0-9]+", normalized_answer)
                 if len(term) > 2
             )
         ):
+            continue
+        try:
+            await locator.check()
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            filled.append({"index": -1 - index, "label": label})
+        except PlaywrightError:
+            continue
+    return filled
+
+
+async def _fill_verified_checkbox_answers(page: Page, profile: dict) -> list[dict]:
+    filled = []
+    checkboxes = page.locator('input[type="checkbox"]')
+    count = await checkboxes.count()
+    for index in range(count):
+        locator = checkboxes.nth(index)
+        if not await locator.is_visible() or not await locator.is_enabled():
+            continue
+        try:
+            label = await locator.evaluate(
+                """element => {
+                    const texts = [];
+                    if (element.labels) {
+                        texts.push(...[...(element.labels)].map(label => label.innerText || ''));
+                    }
+                    texts.push(element.getAttribute('aria-label') || '');
+                    return texts.join(' ').replace(/\\s+/g, ' ').trim();
+                }"""
+            )
+            group_context = await locator.evaluate(
+                """element => {
+                    const container = element.closest('[class*="row"]')
+                        || element.closest('fieldset')
+                        || element.parentElement;
+                    return (container?.innerText || '').replace(/\\s+/g, ' ').trim();
+                }"""
+            )
+        except PlaywrightError:
+            continue
+
+        supporting_answer = _profile_answer_for_group(profile, group_context)
+        if not supporting_answer:
+            continue
+        normalized_answer = _normalized_option(supporting_answer)
+        normalized_label = _normalized_option(label)
+        answer_terms = {
+            term
+            for term in re.findall(r"[a-z0-9]+", normalized_answer)
+            if len(term) > 2
+        }
+        label_terms = set(re.findall(r"[a-z0-9]+", normalized_label))
+        matches = (
+            normalized_label in normalized_answer
+            or normalized_answer in normalized_label
+            or bool(answer_terms and answer_terms.issubset(label_terms))
+        )
+        if not matches:
             continue
         try:
             await locator.check()
@@ -326,6 +450,19 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
         return profile.get("email")
     if re.search(r"\b(?:phone|telephone|mobile|cell|contact number)\b", description):
         return profile.get("phone")
+    if re.search(r"(?:expected|desired).*(?:ctc|salary|compensation)", description):
+        return profile.get("expected_ctc_lpa") or profile.get("expected_ctc")
+    if re.search(r"(?:current|present).*(?:ctc|salary|compensation)", description):
+        return profile.get("current_ctc_lpa") or profile.get("current_ctc")
+    experience_answer = _experience_profile_answer(field, profile)
+    if experience_answer:
+        return experience_answer
+    if re.search(r"\blinkedin\b", description):
+        return profile.get("linkedin_url")
+    if re.search(r"\b(?:github|git hub)\b", description):
+        return profile.get("github_url")
+    if re.search(r"\b(?:portfolio|personal\s+(?:site|website)|website|web\s*site)\b", description):
+        return profile.get("portfolio_url") or profile.get("website_url")
     if re.search(r"\bcity\b", description):
         location = str(profile.get("location") or "")
         return location.split(",", 1)[0].strip() if location else None
@@ -336,7 +473,7 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
     return None
 
 
-async def _fill_text_control(locator, value: str) -> bool:
+async def _fill_text_control(page: Page, locator, value: str) -> bool:
     try:
         await locator.fill(value)
     except PlaywrightError:
@@ -344,6 +481,8 @@ async def _fill_text_control(locator, value: str) -> bool:
 
     await locator.dispatch_event("input")
     await locator.dispatch_event("change")
+    await locator.dispatch_event("blur")
+    await page.wait_for_timeout(250)
     try:
         actual = (await locator.input_value()).strip()
     except PlaywrightError:
@@ -365,10 +504,43 @@ async def _fill_text_control(locator, value: str) -> bool:
         )
         await locator.dispatch_event("input")
         await locator.dispatch_event("change")
+        await locator.dispatch_event("blur")
+        await page.wait_for_timeout(250)
         actual = (await locator.input_value()).strip()
         return actual == value.strip()
     except PlaywrightError:
         return False
+
+
+async def _verify_filled_field(
+    page: Page,
+    locator,
+    field: dict,
+    expected: str,
+) -> bool:
+    if field.get("kind") == "custom_dropdown":
+        return True
+    async def matches() -> bool:
+        await page.wait_for_timeout(250)
+        try:
+            actual = (await locator.input_value()).strip()
+        except PlaywrightError:
+            return False
+        if field["tag"] == "select":
+            selected = await locator.evaluate(
+                "element => element.options[element.selectedIndex]?.text || ''"
+            )
+            return _normalized_option(actual) == _normalized_option(expected) or (
+                _normalized_option(selected) == _normalized_option(expected)
+            )
+        return actual == expected.strip()
+
+    if await matches():
+        return True
+    if field["tag"] != "select" and field.get("kind") != "custom_dropdown":
+        if await _fill_text_control(page, locator, expected):
+            return await matches()
+    return False
 
 
 def _country_code_answer(field: dict, profile: dict) -> str | None:
@@ -391,6 +563,48 @@ def _country_code_answer(field: dict, profile: dict) -> str | None:
     country = str(profile.get("country") or "").casefold()
     if "india" in location or "india" in country:
         return "India (+91)"
+    return None
+
+
+def _country_code_option_match(options: list[dict], answer: str) -> dict | None:
+    answer_digits = re.sub(r"\D", "", answer)
+    if not answer_digits:
+        return None
+    for option in options:
+        label = str(option.get("label") or "")
+        value = str(option.get("value") or "")
+        option_digits = re.sub(r"\D", "", f"{label} {value}")
+        if option_digits == answer_digits or option_digits.endswith(answer_digits):
+            return option
+    return None
+
+
+def _experience_parts(profile: dict) -> tuple[str | None, str | None]:
+    value = profile.get("total_experience")
+    if not isinstance(value, str):
+        value = profile.get("experience_years")
+    if not isinstance(value, str):
+        return None, None
+    years_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)", value, re.I)
+    months_match = re.search(r"(\d+)\s*(?:months?|mos?)", value, re.I)
+    years = years_match.group(1) if years_match else None
+    months = months_match.group(1) if months_match else None
+    if years is None and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", value):
+        years = value.strip()
+    return years, months
+
+
+def _experience_profile_answer(field: dict, profile: dict) -> str | None:
+    description = " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "context")
+    ).casefold()
+    years, months = _experience_parts(profile)
+    if re.search(r"\b(?:experience|years?\s+of\s+experience)\b", description):
+        if re.search(r"\bmonths?\b", description):
+            return months or ("0" if years is not None else None)
+        if re.search(r"\byears?\b", description) and years is not None:
+            return str(int(float(years))) if float(years).is_integer() else years
     return None
 
 
@@ -462,10 +676,14 @@ async def fill_safe(
 
     deterministic_filled = []
     radio_filled = await _fill_verified_radio_answers(page, profile)
+    checkbox_filled = await _fill_verified_checkbox_answers(page, profile)
     await accept_terms_checkboxes(page)
     deterministic_filled.extend(radio_filled)
+    deterministic_filled.extend(checkbox_filled)
     for field in fields:
         if field.get("kind") == "resume_upload":
+            continue
+        if field.get("kind") == "custom_dropdown":
             continue
         answer = _basic_profile_answer(field, profile)
         country_code_answer = _country_code_answer(field, profile)
@@ -479,6 +697,8 @@ async def fill_safe(
         try:
             if field["tag"] == "select":
                 option = _select_option_match(field.get("options", []), answer)
+                if country_code_answer:
+                    option = _country_code_option_match(field.get("options", []), answer)
                 if not option:
                     continue
                 if not await _select_native_option_reliably(locator, option, page):
@@ -489,12 +709,15 @@ async def fill_safe(
                 if re.search(r"\b(?:phone|telephone|mobile)\b",
                              " ".join(str(field.get(key) or "") for key in ("label","name","placeholder")), re.I):
                     answer = _format_phone(answer, field)
-                if not await _fill_text_control(locator, answer):
+                if not await _fill_text_control(page, locator, answer):
                     continue
-            if field["tag"] != "select":
-                deterministic_filled.append({"index": field["index"], "label": field["label"]})
-            else:
-                deterministic_filled.append({"index": field["index"], "label": field["label"]})
+            if not await _verify_filled_field(page, locator, field, answer):
+                logger.warning(
+                    "Deterministic fill did not persist for field %r",
+                    field["label"],
+                )
+                continue
+            deterministic_filled.append({"index": field["index"], "label": field["label"]})
         except PlaywrightError as error:
             logger.warning("Could not deterministically fill field %r: %s", field["label"], error)
 
@@ -552,7 +775,7 @@ async def fill_safe(
             continue
         if field["index"] in deterministic_indexes:
             continue
-        answer = answers.get(field["index"])
+        answer = answers.get(field["index"]) or _basic_profile_answer(field, profile)
         country_code_answer = _country_code_answer(field, profile)
         if country_code_answer:
             answer = country_code_answer
@@ -573,6 +796,8 @@ async def fill_safe(
         if field.get("kind") == "custom_dropdown":
             options = field.get("options", [])
             option = _select_option_match(options, answer)
+            if country_code_answer:
+                option = _country_code_option_match(options, answer)
             if option is None:
                 continue
             try:
@@ -590,6 +815,8 @@ async def fill_safe(
         elif field["tag"] == "select":
             options = field.get("options", [])
             option = _select_option_match(options, answer)
+            if country_code_answer:
+                option = _country_code_option_match(options, answer)
             if option is None:
                 continue
             try:
@@ -600,7 +827,7 @@ async def fill_safe(
                 continue
         else:
             try:
-                if not await _fill_text_control(locator, answer):
+                if not await _fill_text_control(page, locator, answer):
                     logger.warning(
                         "Could not verify fill for field %r (index %s)",
                         field["label"],
@@ -611,6 +838,13 @@ async def fill_safe(
                 logger.warning("Could not fill field %r: %s", field["label"], error)
                 continue
 
+        if not await _verify_filled_field(page, locator, field, answer):
+            logger.warning(
+                "OpenAI fill did not persist for field %r (index %s)",
+                field["label"],
+                field["index"],
+            )
+            continue
         filled.append({"index": field["index"], "label": field["label"]})
 
     await _repair_invalid_fields(page, fields, answers, profile)
@@ -642,12 +876,40 @@ async def advance_if_page_valid(page: Page) -> bool:
         logger.info("Page validation blocked Next/Continue: %s", invalid)
         return False
 
-    next_button = page.get_by_role(
-        "button",
-        name=re.compile(r"^(next|continue|save and continue|save & continue)$", re.I),
+    next_pattern = re.compile(
+        r"\b(?:"
+        r"next|continue|proceed|advance|move forward|go forward|"
+        r"next page|next step|continue to (?:the )?(?:application|next step)|"
+        r"continue application|save and continue|save & continue|"
+        r"save and proceed|save & proceed|"
+        r"proceed to (?:the )?(?:next|application)|"
+        r"forward|onward"
+        r")\b",
+        re.I,
     )
-    if await next_button.count():
-        await next_button.first.click(timeout=5000)
-        await page.wait_for_timeout(500)
-        return True
+    candidates = page.get_by_role("button", name=next_pattern)
+    if await candidates.count():
+        for index in range(await candidates.count()):
+            locator = candidates.nth(index)
+            try:
+                if not await locator.is_visible() or not await locator.is_enabled():
+                    continue
+                await locator.click(timeout=5000)
+                await page.wait_for_timeout(750)
+                return True
+            except PlaywrightError:
+                continue
+
+    links = page.get_by_role("link", name=next_pattern)
+    if await links.count():
+        for index in range(await links.count()):
+            locator = links.nth(index)
+            try:
+                if not await locator.is_visible() or not await locator.is_enabled():
+                    continue
+                await locator.click(timeout=5000)
+                await page.wait_for_timeout(750)
+                return True
+            except PlaywrightError:
+                continue
     return False

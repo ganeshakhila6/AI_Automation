@@ -10,9 +10,164 @@ from playwright.async_api import async_playwright
 from PIL import Image
 
 import backend.browser.form_inspector as form_inspector
+from backend.services.browser_controller import (
+    ControllerResult,
+    _resolve_candidate_value,
+    run_open_application_controller,
+)
 
 
 class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_resolves_literal_profile_email_reference(self):
+        self.assertEqual(
+            _resolve_candidate_value(
+                {"email": "candidate@example.com"},
+                {"value": "{value_ref: profile.email}"},
+            ),
+            "candidate@example.com",
+        )
+
+    async def test_open_application_form_delegates_to_central_controller(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>First name<input name="firstName"></label>
+                   <button type="button">Apply Now</button>"""
+            )
+
+            with patch.object(
+                form_inspector,
+                "run_open_application_controller",
+                new_callable=AsyncMock,
+                return_value=ControllerResult(
+                    page=page,
+                    status="review",
+                ),
+            ) as controller:
+                result = await form_inspector.open_application_form(
+                    page,
+                    profile={"first_name": "Ganesh"},
+                    resume_text="Ganesh",
+                )
+
+            self.assertIs(result, page)
+            controller.assert_awaited_once()
+            await browser.close()
+
+    async def test_central_controller_executes_and_verifies_structured_action(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button"
+                    onclick="document.body.dataset.controller='clicked'">
+                    Apply Now
+                   </button>"""
+            )
+
+            with patch(
+                "backend.services.browser_controller._decide_instruction",
+                new=AsyncMock(
+                    side_effect=[
+                        {
+                            "action": "click",
+                            "purpose": "Open the application",
+                            "locator": {
+                                "strategy": "role",
+                                "role": "button",
+                                "value": "Apply Now",
+                            },
+                        },
+                        {
+                            "action": "complete",
+                            "status": "application_ready",
+                        },
+                    ]
+                ),
+            ):
+                result = await run_open_application_controller(
+                    page,
+                    resume_path="",
+                    profile={},
+                    resume_text="",
+                )
+
+            self.assertEqual(result.status, "application_ready")
+            self.assertEqual(
+                await page.evaluate("document.body.dataset.controller"),
+                "clicked",
+            )
+            self.assertEqual(len(result.history), 1)
+            await browser.close()
+
+    async def test_controller_fills_credentials_and_clicks_sign_in(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>Email<input name="email" type="email"></label>
+                   <label>Password<input name="password" type="password"></label>
+                   <button type="button"
+                    onclick="document.body.dataset.submitted='true'">Sign In</button>"""
+            )
+
+            with patch(
+                "backend.services.browser_controller._decide_instruction",
+                new=AsyncMock(
+                    side_effect=[
+                        {
+                            "action": "fill",
+                            "purpose": "Fill candidate email",
+                            "locator": {"strategy": "name", "value": "email"},
+                            "value_ref": "profile.email",
+                        },
+                        {
+                            "action": "fill",
+                            "purpose": "Fill candidate password",
+                            "locator": {"strategy": "name", "value": "password"},
+                            "value_ref": "profile.portal_password",
+                        },
+                        {
+                            "action": "click",
+                            "purpose": "Submit sign-in",
+                            "locator": {
+                                "strategy": "text",
+                                "value": "Sign In",
+                            },
+                        },
+                        {
+                            "action": "complete",
+                            "status": "application_ready",
+                        },
+                    ]
+                ),
+            ):
+                result = await run_open_application_controller(
+                    page,
+                    resume_path="",
+                    profile={
+                        "email": "candidate@example.com",
+                        "portal_password": "SecretPass123!",
+                    },
+                    resume_text="",
+                )
+
+            self.assertEqual(result.status, "application_ready")
+            self.assertEqual(
+                await page.locator('input[name="email"]').input_value(),
+                "candidate@example.com",
+            )
+            self.assertEqual(
+                await page.locator('input[name="password"]').input_value(),
+                "SecretPass123!",
+            )
+            self.assertEqual(
+                await page.evaluate("document.body.dataset.submitted"),
+                "true",
+            )
+            await browser.close()
+
     async def test_openai_page_actions_include_resume_and_email_sign_in(self):
         screenshot = io.BytesIO()
         Image.new("RGB", (100, 100), "white").save(screenshot, format="PNG")
@@ -124,6 +279,51 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             vision.assert_awaited_once()
             await browser.close()
 
+    async def test_vision_scrolls_before_analyzing_bottom_sign_in_control(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page(viewport={"width": 1280, "height": 720})
+            await page.set_content(
+                """<div style="height: 1800px"></div>
+                   <button type="button" onclick="
+                    document.body.innerHTML =
+                        '<label>Email<input name=email></label>' +
+                        '<label>Password<input type=password name=password></label>'
+                   ">Sign in with email</button>"""
+            )
+            scroll_positions = []
+
+            async def capture_screenshot(*args, **kwargs):
+                scroll_positions.append(
+                    await page.evaluate("window.scrollY")
+                )
+                return b"fake-screenshot"
+
+            with (
+                patch.object(
+                    page,
+                    "screenshot",
+                    new=AsyncMock(side_effect=capture_screenshot),
+                ),
+                patch.object(
+                    form_inspector,
+                    "find_page_actions_with_openai_vision",
+                    new_callable=AsyncMock,
+                    return_value=[
+                        {
+                            "action": "sign_in_with_email",
+                            "label": "Sign in with email",
+                        }
+                    ],
+                ),
+            ):
+                await form_inspector.open_application_form(page)
+
+            self.assertTrue(scroll_positions)
+            self.assertGreater(scroll_positions[0], 0)
+            self.assertTrue(await page.locator('input[name="email"]').is_visible())
+            await browser.close()
+
     async def test_accepts_location_prompt_and_terms_checkboxes(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -219,6 +419,49 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
             await browser.close()
 
+    async def test_accepts_generic_allow_cookie_button(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<section id="cookie-consent">
+                    <p>We use cookies.</p>
+                    <button onclick="this.closest('#cookie-consent').remove()">Allow</button>
+                   </section>"""
+            )
+
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
+            await page.wait_for_timeout(300)
+            self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
+            await browser.close()
+
+    async def test_dismisses_chatbot_close_control(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<section id="chatbot">
+                    <button aria-label="Close chatbot"
+                        onclick="this.closest('#chatbot').remove()">×</button>
+                   </section>"""
+            )
+
+            self.assertTrue(await form_inspector.dismiss_chatbot_overlay(page))
+            await page.wait_for_timeout(300)
+            self.assertEqual(await page.locator("#chatbot").count(), 0)
+            await browser.close()
+
+    async def test_detects_navigation_error_page(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                "<p>This site can't be reached. DNS_PROBE_FINISHED_NXDOMAIN</p>"
+            )
+
+            self.assertTrue(await form_inspector.has_navigation_error(page))
+            await browser.close()
+
     async def test_follows_apply_link_and_waits_for_form_fields(self):
         original_validator = form_inspector.validate_job_url
         form_inspector.validate_job_url = lambda url: url
@@ -282,7 +525,7 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vision_timeout_does_not_block_application_discovery(self):
         async def slow_vision(_screenshot):
-            await asyncio.sleep(1)
+            await asyncio.sleep(3)
             return []
 
         async with async_playwright() as playwright:
@@ -291,7 +534,7 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             await page.set_content("<p>No application controls</p>")
 
             with (
-                patch.object(form_inspector, "PAGE_ACTION_VISION_TIMEOUT_SECONDS", 0.01),
+                patch.object(form_inspector, "PAGE_ACTION_VISION_TIMEOUT_SECONDS", 2),
                 patch.object(
                     page,
                     "screenshot",
@@ -532,6 +775,107 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 "person@example.com",
             )
             self.assertEqual(await page.locator("input[type=password]").input_value(), "")
+            await browser.close()
+
+    async def test_login_email_overwrites_browser_autofill(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form action="/login">
+                    <label for="signInName">Email Address</label>
+                    <input type="email" name="signInName" id="signInName"
+                           value="browser@example.com">
+                </form>"""
+            )
+
+            self.assertTrue(
+                await form_inspector.fill_login_email(page, "candidate@example.com")
+            )
+            self.assertEqual(
+                await page.locator("#signInName").input_value(),
+                "candidate@example.com",
+            )
+            await browser.close()
+
+    async def test_login_password_overwrites_password_manager_autofill(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form action="/login">
+                    <input type="email" name="email" value="candidate@example.com">
+                    <input type="password" name="password" value="old-password">
+                </form>"""
+            )
+
+            filled_email, filled_password = await form_inspector.fill_portal_credentials(
+                page,
+                "candidate@example.com",
+                "SupportingDocPassword",
+            )
+
+            self.assertTrue(filled_email)
+            self.assertTrue(filled_password)
+            self.assertEqual(
+                await page.locator('input[type="password"]').input_value(),
+                "SupportingDocPassword",
+            )
+            await browser.close()
+
+    async def test_accept_cookie_consent_supports_common_action_wording(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div id="cookie-banner">
+                    <button>I Accept</button>
+                </div>"""
+            )
+
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
+            await browser.close()
+
+    async def test_unavailable_job_message_is_detected(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<main>
+                    The job that you were looking for either does not exist or is no longer open.
+                </main>"""
+            )
+
+            self.assertTrue(await form_inspector.has_unavailable_job_message(page))
+            await browser.close()
+
+    async def test_captcha_is_detected_and_not_accepted_automatically(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe>"""
+            )
+
+            self.assertTrue(await form_inspector.has_captcha_challenge(page))
+            await browser.close()
+
+    async def test_required_terms_checkbox_is_accepted_but_marketing_is_not(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label><input type="checkbox" id="terms">
+                    I agree to the Terms and Conditions
+                </label>
+                <label><input type="checkbox" id="marketing">
+                    I agree to receive marketing emails
+                </label>"""
+            )
+
+            self.assertTrue(await form_inspector.accept_terms_checkboxes(page))
+            self.assertTrue(await page.locator("#terms").is_checked())
+            self.assertFalse(await page.locator("#marketing").is_checked())
             await browser.close()
 
     async def test_email_only_sign_in_step_is_detected_from_its_label(self):

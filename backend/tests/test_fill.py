@@ -8,6 +8,7 @@ from backend.browser.fill import (
     FIELD_SELECTOR,
     _select_option_match,
     _fill_verified_radio_answers,
+    _fill_verified_checkbox_answers,
 )
 
 from playwright.async_api import async_playwright
@@ -21,7 +22,7 @@ from backend.services.field_mapper import (
     validate_suggestions,
 )
 from backend.browser.fill import upload_resume
-from backend.browser.fill import fill_safe
+from backend.browser.fill import advance_if_page_valid, fill_safe
 from backend.browser.form_inspector import inspect
 
 
@@ -326,6 +327,98 @@ class RegionOptionMatchingTests(unittest.TestCase):
 
 
 class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_advances_with_equivalent_next_button_wording(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button"
+                    onclick="document.body.dataset.advanced='true'">
+                    Proceed to the next step
+                   </button>"""
+            )
+
+            advanced = await advance_if_page_valid(page)
+
+            self.assertTrue(advanced)
+            self.assertEqual(
+                await page.evaluate("document.body.dataset.advanced"),
+                "true",
+            )
+            await browser.close()
+
+    async def test_advances_with_next_page_link(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<a href="#next"
+                    onclick="event.preventDefault(); document.body.dataset.advanced='true'">
+                    Next Page
+                   </a>"""
+            )
+
+            advanced = await advance_if_page_valid(page)
+
+            self.assertTrue(advanced)
+            self.assertEqual(
+                await page.evaluate("document.body.dataset.advanced"),
+                "true",
+            )
+            await browser.close()
+
+    async def test_retries_when_application_script_clears_filled_value(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>First name*
+                       <input name="firstName"
+                         oninput="if (!window.resetDone) {
+                           window.resetDone = true;
+                           setTimeout(() => this.value = '', 350);
+                         }">
+                   </label>"""
+            )
+            fields = [
+                {
+                    "index": 0,
+                    "tag": "input",
+                    "type": "text",
+                    "kind": "field",
+                    "label": "First name*",
+                    "name": "firstName",
+                    "placeholder": "",
+                }
+            ]
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                filled = await fill_safe(
+                    page,
+                    fields,
+                    "Ganesh Akhila",
+                    {"first_name": "Ganesh Akhila"},
+                )
+
+            self.assertEqual(
+                filled,
+                [{"index": 0, "label": "First name*"}],
+            )
+            self.assertEqual(
+                await page.locator('input[name="firstName"]').input_value(),
+                "Ganesh Akhila",
+            )
+            await browser.close()
+
     async def test_fills_generic_application_form_and_uploads_resume(self):
         from pathlib import Path
         import tempfile
@@ -411,6 +504,171 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await page.locator("#DisclaimerText").is_checked())
                 self.assertTrue(any(item["label"] == "First Name*" for item in filled))
                 await browser.close()
+
+    async def test_url_fields_use_only_the_matching_profile_url(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>LinkedIn Profile
+                       <input id="linkedin">
+                   </label>
+                   <label>GitHub Profile
+                       <input id="github">
+                   </label>
+                   <label>Website
+                       <input id="website">
+                   </label>"""
+            )
+            fields = await inspect(page)
+            profile = {
+                "linkedin_url": "https://linkedin.com/in/candidate",
+                "github_url": "https://github.com/candidate",
+                "portfolio_url": "https://candidate.example",
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(
+                await page.locator("#linkedin").input_value(),
+                "https://linkedin.com/in/candidate",
+            )
+            self.assertEqual(
+                await page.locator("#github").input_value(),
+                "https://github.com/candidate",
+            )
+            self.assertEqual(
+                await page.locator("#website").input_value(),
+                "https://candidate.example",
+            )
+            await browser.close()
+
+    async def test_country_code_and_experience_dropdowns_use_profile_facts(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>Mobile Phone Country Code
+                       <select id="countryCode">
+                           <option value="">Select</option>
+                           <option value="+91">India (+91)</option>
+                       </select>
+                   </label>
+                   <label>Experience (in years)
+                       <select id="years">
+                           <option value="">Select</option>
+                           <option value="2">2</option>
+                       </select>
+                   </label>
+                   <label>Experience (in months)
+                       <select id="months">
+                           <option value="">Select</option>
+                           <option value="0">0</option>
+                       </select>
+                   </label>"""
+            )
+            fields = await inspect(page)
+            profile = {
+                "phone": "+91 9030228941",
+                "location": "Hyderabad, India",
+                "total_experience": "2 years 0 months",
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(await page.locator("#countryCode").input_value(), "+91")
+            self.assertEqual(await page.locator("#years").input_value(), "2")
+            self.assertEqual(await page.locator("#months").input_value(), "0")
+            await browser.close()
+
+    async def test_expected_salary_uses_profile_ctc(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                '<label>What is your expected annual CTC/salary?'
+                '<input id="salary" name="salaryExpectation"></label>'
+            )
+            fields = await inspect(page)
+            profile = {"expected_ctc_lpa": "10"}
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(await page.locator("#salary").input_value(), "10")
+            await browser.close()
+
+    async def test_notice_period_radio_uses_group_question_context(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div class="row">
+                    <h3>What is your notice period?</h3>
+                    <label><input type="radio" name="notice" value="immediate">Can join immediately</label>
+                    <label><input type="radio" name="notice" value="15">&lt;15 days</label>
+                </div>"""
+            )
+            profile = {"notice_period_days": "0"}
+
+            filled = await _fill_verified_radio_answers(page, profile)
+
+            self.assertTrue(await page.locator('input[value="immediate"]').is_checked())
+            self.assertTrue(filled)
+            await browser.close()
+
+    async def test_checkbox_group_uses_supporting_profile_answer(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div class="row">
+                    <h3>Which model systems have you worked with in production?</h3>
+                    <label><input type="checkbox" value="llm">LLM fine-tuning / post-training</label>
+                    <label><input type="checkbox" value="agent">Agent runtimes / tool-use systems</label>
+                </div>"""
+            )
+            profile = {
+                "which_model_systems_have_you_worked_with_in_production": (
+                    "LLM fine-tuning / post-training"
+                )
+            }
+
+            filled = await _fill_verified_checkbox_answers(page, profile)
+
+            self.assertTrue(await page.locator('input[value="llm"]').is_checked())
+            self.assertFalse(await page.locator('input[value="agent"]').is_checked())
+            self.assertTrue(filled)
+            await browser.close()
 
     async def test_uploads_to_ashby_system_resume_input(self):
         from pathlib import Path

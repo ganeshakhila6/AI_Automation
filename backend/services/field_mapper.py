@@ -87,6 +87,30 @@ def _field_is_excluded(field: dict) -> bool:
 
 def _direct_profile_value(field: dict, profile: dict) -> str | None:
     description = _field_description(field)
+    if re.search(r"\b(?:experience|years?\s+of\s+experience)\b", description):
+        total_experience = profile.get("total_experience") or profile.get("experience_years")
+        if isinstance(total_experience, str):
+            years_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)", total_experience, re.I)
+            months_match = re.search(r"(\d+)\s*(?:months?|mos?)", total_experience, re.I)
+            if re.search(r"\bmonths?\b", description):
+                return months_match.group(1) if months_match else ("0" if years_match else None)
+            if re.search(r"\byears?\b", description) and years_match:
+                years = float(years_match.group(1))
+                return str(int(years)) if years.is_integer() else str(years)
+            if re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", total_experience):
+                return total_experience.strip()
+    if re.search(r"\blinkedin\b", description):
+        value = profile.get("linkedin_url")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if re.search(r"\b(?:github|git hub)\b", description):
+        value = profile.get("github_url")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if re.search(r"\b(?:portfolio|personal\s+(?:site|website)|website|web\s*site)\b", description):
+        value = profile.get("portfolio_url") or profile.get("website_url")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     voluntary_aliases = (
         (r"\bgender\b", ("gender", "sex")),
         (r"\bdisability\b", ("disability",)),
@@ -123,6 +147,13 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
         value = profile.get("notice_period_days") or profile.get("notice_period")
         if isinstance(value, str) and value.strip():
             return re.search(r"\d+", value).group(0) if re.search(r"\d+", value) else value.strip()
+    if re.search(r"\b(?:total work experience|total experience|years?\s+of\s+(?:software|ml|ai)|experience building production)\b", description):
+        total_experience = profile.get("total_experience") or profile.get("experience_years")
+        if isinstance(total_experience, str) and total_experience.strip():
+            years_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)", total_experience, re.I)
+            if years_match:
+                years = float(years_match.group(1))
+                return str(int(years)) if years.is_integer() else str(years)
     if re.search(r"\b(?:address|street)\b", description):
         if re.search(r"\b(?:address\s*(?:line\s*)?[12]|street)\b", description):
             address = profile.get("address") or profile.get("address_line_1")
@@ -267,6 +298,17 @@ def validate_suggestions(fields: list[dict], suggestions: object, source: str) -
         ):
             continue
         field_description = _field_description(field)
+        normalized_value = value.strip().casefold()
+        if re.search(r"\blinkedin\b", field_description) and "linkedin.com" not in normalized_value:
+            continue
+        if re.search(r"\b(?:github|git hub)\b", field_description) and "github.com" not in normalized_value:
+            continue
+        if (
+            re.search(r"\b(?:portfolio|personal\s+(?:site|website)|website|web\s*site)\b", field_description)
+            and not re.search(r"\b(?:linkedin|github)\b", field_description)
+            and re.search(r"(?:linkedin\.com|github\.com)", normalized_value)
+        ):
+            continue
         if re.search(r"\b(?:address|street)\b", field_description):
             address_evidence = re.search(
                 r"(?i)\b(?:address|street|residence|residential)\b|(?:road|rd|lane|ln|avenue|ave)\b",

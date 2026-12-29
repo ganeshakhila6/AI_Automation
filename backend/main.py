@@ -32,11 +32,15 @@ from backend.browser.form_inspector import (
     fill_signup_profile_fields,
     fill_generic_registration_fields,
     fill_one_time_code,
+    has_automation_challenge,
+    has_captcha_challenge,
+    has_unavailable_job_message,
     has_authentication_gate,
     has_login_failure,
     click_account_creation_action,
     click_authentication_submit,
     has_cookie_consent_banner,
+    has_navigation_error,
     has_one_time_code_input,
     has_application_fields,
     accept_cookie_consent,
@@ -1293,6 +1297,36 @@ async def _run_application(aid:str):
                 for key, value in candidate_profile.items()
                 if key != "supporting_document" and value not in (None, "")
             })
+            supporting_email = str(
+                supporting_profile_data.get("email")
+                or ""
+            ).strip()
+            supporting_password = str(
+                supporting_profile_data.get("portal_password")
+                or ""
+            ).strip()
+            candidate_email = str(
+                candidate.get("email")
+                or candidate.get("normalized_email")
+                or ""
+            ).strip()
+            if candidate_email and not resume_profile.get("email"):
+                resume_profile["email"] = candidate_email
+            if supporting_email:
+                resume_profile["email"] = supporting_email
+            if supporting_password:
+                resume_profile["portal_password"] = supporting_password
+
+        logger.info(
+            "Application %s supporting document source=%s cache=%s password_present=%s",
+            aid,
+            a.get("supporting_document_id") or "none",
+            bool(cached_supporting),
+            bool(
+                supporting_profile_data.get("portal_password")
+                or resume_profile.get("portal_password")
+            ),
+        )
 
         playwright = await async_playwright().start()
         browser = await playwright.chromium.launch(headless=settings.playwright_headless)
@@ -1320,6 +1354,10 @@ async def _run_application(aid:str):
                 error,
             )
             await page.wait_for_timeout(500)
+        if await has_navigation_error(page):
+            raise RuntimeError(
+                "The job URL host could not be resolved. Check the URL and DNS."
+            )
         if not (page.url or "").startswith("https://"):
             raise RuntimeError("The job page did not open.")
         await page.bring_to_front()
@@ -1390,10 +1428,29 @@ async def _run_application(aid:str):
             return False
 
         async def open_application_page(current_page: Page) -> Page | None:
+            controller_profile = dict(resume_profile)
+            portal_host = (urlparse(current_page.url).hostname or "").lower().rstrip(".")
+            portal_credential = await db.get_portal_credential(
+                a["candidate_id"],
+                portal_host,
+            )
+            if portal_credential:
+                controller_profile["portal_password"] = decrypt_password(
+                    portal_credential["password_encrypted"]
+                )
+            else:
+                controller_profile["portal_password"] = (
+                    extract_portal_password(resume_profile, candidate_source_text)
+                    or default_password(
+                        str(resume_profile.get("first_name") or "")
+                    )
+                )
             try:
                 opened_page = await open_application_form(
                     current_page,
                     resume_path=str(resume_path),
+                    profile=controller_profile,
+                    resume_text=candidate_source_text,
                 )
             except PlaywrightError:
                 if current_page.is_closed():
@@ -1645,6 +1702,43 @@ async def _run_application(aid:str):
         if opened_page is None:
             return
         page = opened_page
+        captcha_present = await has_captcha_challenge(page)
+        if await has_automation_challenge(page):
+            await db.applications.update_one(
+                {"application_id": aid},
+                {"$set": {
+                    "application_status": "Opened for manual entry",
+                    "error_details": (
+                        "The portal displayed a Cloudflare or automated-browser security "
+                        "challenge. Complete the verification manually; no credentials "
+                        "were submitted."
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            browser_sessions[aid] = (playwright, browser, page)
+            keep_browser_open = True
+            def release_challenge_session():
+                session = browser_sessions.pop(aid, None)
+                if session:
+                    asyncio.create_task(session[0].stop())
+            page.on("close", release_challenge_session)
+            browser.on("disconnected", release_challenge_session)
+            await page.bring_to_front()
+            return
+        if await has_unavailable_job_message(page):
+            await db.applications.update_one(
+                {"application_id": aid},
+                {"$set": {
+                    "application_status": "Failed",
+                    "error_details": (
+                        "The job requisition is filled, closed, unavailable, or no longer "
+                        "open. No application fields were submitted."
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            return
         await dismiss_optional_save_progress_modal(page)
 
         async def continue_after_login_check(current_page: Page) -> tuple[bool, list[dict]]:
@@ -1867,7 +1961,9 @@ async def _run_application(aid:str):
             filled = []
             llm_message = f" OpenAI unavailable: {error}"
         await page.bring_to_front()
-        status = "Ready for review" if filled else "Opened for manual entry"
+        status = "Opened for manual entry" if captcha_present else (
+            "Ready for review" if filled else "Opened for manual entry"
+        )
         if not has_application_fields(fields):
             details = (
                 "The job page opened, but no application fields appeared after checking "
@@ -1878,7 +1974,13 @@ async def _run_application(aid:str):
                 f"Found {len(fields)} fields and filled {len(filled)} with matching resume "
                 f"facts. Page validation completed"
                 + (f" and {advanced_pages} validated Next/Continue step(s) were opened." if advanced_pages else "; Next/Continue was not activated.")
-                + f" Review the form; nothing was submitted.{llm_message}"
+                + (
+                    " CAPTCHA verification is required; complete it manually in the "
+                    "Playwright window, then review the form."
+                    if captcha_present
+                    else " Review the form; nothing was submitted."
+                )
+                + llm_message
             )
         else:
             details = (

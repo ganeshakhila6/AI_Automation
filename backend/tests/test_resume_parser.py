@@ -9,6 +9,13 @@ from backend.services.resume_parser import (
 
 
 class ResumeProfileExtractionTests(unittest.TestCase):
+    def test_extracts_email_from_additional_details(self):
+        supporting = supporting_profile(
+            "Q1. What is your email address?\n"
+            "A. candidate.details@example.com"
+        )
+        self.assertEqual(supporting["email"], "candidate.details@example.com")
+
     def test_extracts_voluntary_identity_answers(self):
         supporting = supporting_profile(
             "Q52. What is your gender?\nA. Female\n"
