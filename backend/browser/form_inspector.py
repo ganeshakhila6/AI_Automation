@@ -27,6 +27,13 @@ AUTHENTICATION_FIELD = re.compile(
     re.IGNORECASE,
 )
 PAGE_ACTION_VISION_TIMEOUT_SECONDS = 5
+PRIORITY_PAGE_ACTION_PATTERN = re.compile(
+    r"\b(?:autofill|auto[- ]?fill|fill|upload)\b.*\b(?:resume|cv|file|document)\b"
+    r"|(?:resume|cv|file|document).*"
+    r"\b(?:autofill|auto[- ]?fill|fill|upload)\b"
+    r"|sign[- ]?in with email",
+    re.IGNORECASE,
+)
 OPEN_APPLICATION_ACTION_SCRIPT = r"""() => {
     const matches = el => {
       const action = /(?:\bapply\b|\beasy apply\b|\b(?:start|continue|begin|open|enter|go to) (?:to |your |the )?(?:application|application form)\b|\b(?:job )?application(?: form)?\b|\bs(?:ubmit|end) (?:your )?application(?:\s+now)?\b)/i;
@@ -1146,111 +1153,102 @@ async def wait_for_authentication_or_application_fields(
     return False, fields
 
 
-async def handle_live_page_actions(page: Page) -> bool:
-    if page.is_closed():
-        return False
-    await dismiss_chatbot_widget(page)
-    try:
-        screenshot = await page.screenshot(full_page=True)
-        visible_text = await page.locator("body").inner_text(timeout=1500)
-        actions = await asyncio.wait_for(
-            find_live_page_actions(screenshot, page.url, visible_text),
-            timeout=PAGE_ACTION_VISION_TIMEOUT_SECONDS,
-        )
-    except (LLMError, asyncio.TimeoutError, PlaywrightError):
-        return False
+async def _action_locator(page: Page, label: str):
+    locator = page.get_by_role(
+        "button",
+        name=re.compile(re.escape(label), re.I),
+    ).first
+    if await locator.count() == 0:
+        locator = page.get_by_role(
+            "link",
+            name=re.compile(re.escape(label), re.I),
+        ).first
+    if await locator.count() == 0:
+        locator = page.get_by_text(label, exact=False).first
+    return locator
 
-    progress = False
-    final_control_pattern = re.compile(
-        r"\b(?:submit|send application|apply now|confirm and submit|finish)\b",
-        re.I,
-    )
-    for action in actions:
-        action_name = action["action"]
-        label = action["label"]
-        if action_name not in {
-            "open_application",
-            "click_safe",
-            "login",
-            "accept_cookies",
-            "close_modal",
-            "upload_resume",
-            "close_chatbot",
-        }:
-            continue
-        if action_name == "close_chatbot":
-            progress = await dismiss_chatbot_widget(page) or progress
-            continue
-        if final_control_pattern.search(label):
-            continue
-        try:
-            locator = None
-            for frame in list(page.frames):
-                if frame.is_detached():
-                    continue
-                candidate = frame.get_by_role(
-                    "button",
-                    name=re.compile(re.escape(label), re.I),
-                ).first
-                if await candidate.count() == 0:
-                    candidate = frame.get_by_role(
-                        "link",
-                        name=re.compile(re.escape(label), re.I),
-                    ).first
-                if await candidate.count() == 0:
-                    candidate = frame.get_by_text(label, exact=False).first
-                if await candidate.count() and await candidate.is_visible():
-                    locator = candidate
-                    break
-            if locator is None:
-                continue
-            if not await locator.is_visible():
-                continue
-            is_submit = await locator.evaluate(
-                """element => {
-                    const control = element.closest(
-                        'button,input,[role="button"],a'
-                    ) || element;
-                    return !!control.closest('form') && (
-                        control.matches('button[type="submit"],input[type="submit"]')
-                        || control.type === 'submit'
-                    );
-                }"""
+
+async def _set_resume_file(page: Page, resume_path: str) -> bool:
+    if not resume_path:
+        return False
+    file_inputs = page.locator('input[type="file"]')
+    count = await file_inputs.count()
+    for index in range(count):
+        locator = file_inputs.nth(index)
+        attributes = " ".join(
+            filter(
+                None,
+                [
+                    await locator.get_attribute("name"),
+                    await locator.get_attribute("id"),
+                    await locator.get_attribute("accept"),
+                    await locator.evaluate(
+                        "element => [...(element.labels || [])]"
+                        ".map(label => label.innerText).join(' ')"
+                    ),
+                ],
             )
-            if is_submit and action_name not in {"login", "upload_resume"}:
-                continue
-            await locator.click(timeout=5000)
-            await page.wait_for_timeout(1000)
-            progress = True
-        except PlaywrightError:
-            continue
-    return progress
+        )
+        if re.search(r"\b(?:resume|cv|curriculum vitae|document|file)\b", attributes, re.I):
+            await locator.set_input_files(resume_path)
+            return True
+    if count:
+        await file_inputs.first.set_input_files(resume_path)
+        return True
+    return False
 
 
-async def open_application_form(page: Page) -> Page:
-    async def find_live_application_page(current_page: Page) -> Page:
+async def _click_autofill_resume(
+    page: Page,
+    label: str,
+    resume_path: str,
+) -> bool:
+    locator = await _action_locator(page, label)
+    if not await locator.count() or not await locator.is_visible():
+        return False
+
+    clicked = False
+    if resume_path:
         try:
-            candidates = list(current_page.context.pages)
-        except Exception:
-            candidates = [current_page]
-        candidates = [candidate for candidate in reversed(candidates) if not candidate.is_closed()]
-        for candidate in candidates:
-            try:
-                candidate_fields = await inspect(candidate)
-                if has_application_fields(candidate_fields):
-                    return candidate
-            except PlaywrightError:
-                continue
-        for candidate in candidates:
-            if candidate is not current_page:
-                try:
-                    if await has_authentication_gate(candidate):
-                        return candidate
-                except PlaywrightError:
-                    continue
-        return current_page
+            async with page.expect_file_chooser(timeout=5000) as chooser_info:
+                await locator.click(timeout=5000)
+                clicked = True
+            chooser = await chooser_info.value
+            await chooser.set_files(resume_path)
+            await page.wait_for_timeout(500)
+            return True
+        except PlaywrightTimeoutError:
+            pass
+        except PlaywrightError:
+            pass
 
-    page = await find_live_application_page(page)
+    if not clicked:
+        try:
+            await locator.click(timeout=5000)
+        except PlaywrightError:
+            return False
+    await page.wait_for_timeout(500)
+    if resume_path:
+        return await _set_resume_file(page, resume_path)
+    return True
+
+
+async def _click_sign_in_with_email(page: Page, label: str) -> bool:
+    locator = await _action_locator(page, label)
+    if not await locator.count() or not await locator.is_visible():
+        return False
+    try:
+        await locator.click(timeout=5000)
+        await page.wait_for_timeout(750)
+        return True
+    except PlaywrightError:
+        return False
+
+
+async def open_application_form(
+    page: Page,
+    resume_path: str = "",
+) -> Page:
     try:
         for _ in range(2):
             body_text = (await page.locator("body").inner_text(timeout=1500)).strip()
@@ -1276,14 +1274,18 @@ async def open_application_form(page: Page) -> Page:
 
     try:
         dom_action = await page.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
-        if dom_action:
+        body_text = await page.locator("body").inner_text(timeout=1500)
+        priority_action_visible = bool(
+            PRIORITY_PAGE_ACTION_PATTERN.search(body_text)
+        )
+        if dom_action and not priority_action_visible:
             actions = []
         else:
             actions = await asyncio.wait_for(
                 find_vision_actions(),
                 timeout=PAGE_ACTION_VISION_TIMEOUT_SECONDS,
             )
-    except (LLMError, asyncio.TimeoutError):
+    except (LLMError, asyncio.TimeoutError, PlaywrightError):
         actions = []
 
     for action in actions:
@@ -1303,6 +1305,16 @@ async def open_application_form(page: Page) -> Page:
                     await page.wait_for_timeout(300)
             except PlaywrightError:
                 pass
+
+        elif action["action"] == "autofill_resume":
+            await _click_autofill_resume(
+                page,
+                action["label"],
+                resume_path,
+            )
+
+        elif action["action"] == "sign_in_with_email":
+            await _click_sign_in_with_email(page, action["label"])
         elif action["action"] == "close_chatbot":
             try:
                 locator = page.get_by_role(
@@ -1456,3 +1468,69 @@ async def open_application_form(page: Page) -> Page:
         except PlaywrightError:
             continue
     return page
+
+
+async def find_live_application_page(page: Page) -> Page:
+    """Return the most recently opened page that contains the application flow."""
+    if page.is_closed():
+        return page
+    for candidate in reversed(page.context.pages):
+        if candidate.is_closed():
+            continue
+        try:
+            if await has_authentication_gate(candidate):
+                return candidate
+            if has_application_fields(await inspect(candidate)):
+                return candidate
+        except PlaywrightError as error:
+            if candidate.is_closed() or _is_navigation_race(error):
+                continue
+            raise
+    return page
+
+
+async def handle_live_page_actions(page: Page) -> bool:
+    """Apply safe page actions while refusing form submission controls."""
+    if page.is_closed():
+        return False
+    try:
+        screenshot = await page.screenshot(full_page=True)
+        visible_text = (await page.locator("body").inner_text(timeout=1500))[:12000]
+        actions = await find_live_page_actions(screenshot, page.url, visible_text)
+    except (LLMError, PlaywrightError):
+        return False
+
+    progressed = False
+    for action in actions:
+        if action.get("action") not in {"click_safe", "open_application"}:
+            continue
+        label = str(action.get("label") or "").strip()
+        if not label:
+            continue
+        locator = page.get_by_role(
+            "button", name=re.compile(re.escape(label), re.I)
+        ).first
+        if await locator.count() == 0:
+            locator = page.get_by_role(
+                "link", name=re.compile(re.escape(label), re.I)
+            ).first
+        if await locator.count() == 0:
+            locator = page.get_by_text(label, exact=False).first
+        try:
+            if not await locator.is_visible():
+                continue
+            is_submit = await locator.evaluate(
+                """element => {
+                    const control = element.closest('button, input, [role=\"button\"], a') || element;
+                    return control.matches('button[type=\"submit\"], input[type=\"submit\"]')
+                        || control.type === 'submit';
+                }"""
+            )
+            if is_submit:
+                continue
+            await locator.click(timeout=5000)
+            progressed = True
+            await page.wait_for_timeout(300)
+        except PlaywrightError:
+            continue
+    return progressed
