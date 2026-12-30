@@ -3,6 +3,7 @@ import re
 import asyncio
 import mimetypes
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
@@ -10,9 +11,11 @@ from playwright.async_api import Page
 from backend.services.field_mapper import (
     LLMError,
     _field_is_excluded,
+    generate_unmatched_answers,
     map_fields_with_llm,
     map_fields_with_page_vision,
 )
+from backend.services.resume_parser import is_valid_phone_number
 from backend.browser.form_inspector import accept_terms_checkboxes
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,68 @@ def _field_locator(page: Page, field: dict):
         return page.locator(FIELD_SELECTOR).nth(field.get("locator_index", field["index"]))
     return frames[frame_index].locator(FIELD_SELECTOR).nth(
         field.get("locator_index", field["index"])
+    )
+
+
+def _is_phone_field(field: dict) -> bool:
+    description = " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "context")
+    )
+    if re.search(
+        r"(?:country.*(?:code|dial)|(?:code|dial).*(?:country|phone))",
+        description,
+        re.I,
+    ):
+        return False
+    return field.get("type") == "tel" or bool(
+        re.search(r"\b(?:phone|telephone|mobile|cell|contact number)\b", description, re.I)
+    )
+
+
+def _profile_contains_secret(value: str, profile: dict) -> bool:
+    secrets = []
+
+    def collect(item):
+        if isinstance(item, dict):
+            for key, nested in item.items():
+                if re.search(r"(?:password|passwd|passcode|secret)", str(key), re.I):
+                    if isinstance(nested, str) and nested:
+                        secrets.append(nested)
+                else:
+                    collect(nested)
+        elif isinstance(item, list):
+            for nested in item:
+                collect(nested)
+
+    collect(profile)
+    return any(secret in value for secret in secrets)
+
+
+def _is_website_field(field: dict) -> bool:
+    description = " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "context")
+    )
+    return bool(
+        re.search(r"\b(?:website|web site|personal url|portfolio url)\b", description, re.I)
+    )
+
+
+def _is_valid_website(value: str) -> bool:
+    candidate = value.strip()
+    if not candidate:
+        return False
+    parsed = urlsplit(
+        candidate if re.match(r"^https?://", candidate, re.I)
+        else f"https://{candidate}"
+    )
+    return bool(
+        parsed.scheme in {"http", "https"}
+        and parsed.hostname
+        and "." in parsed.hostname
+        and not parsed.username
+        and not parsed.password
     )
 
 
@@ -158,7 +223,15 @@ async def upload_resume(
                         );
                     }"""
                 )
-                if "_systemfield_resume" in attributes:
+                is_resume_autofill = bool(
+                    re.search(
+                        r"\bautofill\b|easy[\s_-]*apply|easy[\s_-]*resume",
+                        attributes,
+                    )
+                )
+                if is_resume_autofill:
+                    rank = 5
+                elif "_systemfield_resume" in attributes:
                     rank = 0
                 elif re.search(r"resume|curriculum vitae|\bcv\b", attributes):
                     rank = 1 if in_active_dialog else 2
@@ -484,6 +557,10 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
         str(field.get(key) or "")
         for key in ("label", "name", "placeholder", "context", "autocomplete")
     ).casefold()
+    if re.search(r"\blinkedin\b", description):
+        value = profile.get("linkedin_url")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     if re.search(r"\b(?:state|province|region|county|administrative division)\b", description):
         return (
             profile.get("state")
@@ -499,14 +576,20 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
     if re.search(r"\b(?:e[\s-]?mail|email address)\b", description):
         return profile.get("email")
     if re.search(r"\b(?:phone|telephone|mobile|cell|contact number)\b", description):
-        return profile.get("phone")
+        phone = profile.get("phone")
+        return phone if is_valid_phone_number(phone) else None
     if re.search(r"\bcity\b", description):
         location = str(profile.get("location") or "")
         return location.split(",", 1)[0].strip() if location else None
     if re.search(r"\bcountry\b", description) and not re.search(r"(?:code|dial)", description):
         location = str(profile.get("location") or "")
         location_parts = [part.strip() for part in location.split(",") if part.strip()]
-        return profile.get("country") or (location_parts[-1] if len(location_parts) >= 2 else None)
+        country = profile.get("country") or (
+            location_parts[-1] if len(location_parts) >= 2 else None
+        )
+        if isinstance(country, str) and country.strip().casefold() == "indian":
+            return "India"
+        return country
     return None
 
 
@@ -555,17 +638,29 @@ def _country_code_answer(field: dict, profile: dict) -> str | None:
     match = re.match(r"^\s*\+(\d{1,3})", phone)
     if match:
         dialing_code = match.group(1)
-        location = str(profile.get("location") or "").casefold()
-        country = str(profile.get("country") or "").casefold()
-        if dialing_code == "91" and ("india" in location or "india" in country or not country):
+        if dialing_code == "91":
             return "India (+91)"
         return f"+{dialing_code}"
 
     location = str(profile.get("location") or "").casefold()
     country = str(profile.get("country") or "").casefold()
-    if "india" in location or "india" in country:
+    if re.search(r"\bindia\b", location) or country.strip() in {"india", "in"}:
         return "India (+91)"
     return None
+
+
+def _normalize_country_answer(field: dict, answer: str) -> str:
+    description = " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "context")
+    )
+    if (
+        re.search(r"\bcountry\b", description, re.I)
+        and not re.search(r"(?:code|dial)", description, re.I)
+        and answer.strip().casefold() == "indian"
+    ):
+        return "India"
+    return answer
 
 
 async def _repair_invalid_fields(page: Page, fields: list[dict], answers: dict[int, str], profile: dict):
@@ -606,6 +701,8 @@ async def _repair_invalid_fields(page: Page, fields: list[dict], answers: dict[i
                     pass
         elif re.search(r"\b(?:phone|telephone|mobile)\b", description, re.I) or field.get("type") == "tel":
             phone = str(profile.get("phone") or answers.get(field["index"]) or "")
+            if not is_valid_phone_number(phone):
+                continue
             digits = re.sub(r"\D", "", phone)
             candidates = [phone, digits]
             if digits:
@@ -631,6 +728,9 @@ async def fill_safe(
     resume_path: str = "",
     resume_bytes: bytes | None = None,
     resume_filename: str = "resume.pdf",
+    mapping_warnings: list[str] | None = None,
+    allow_generated_answers: bool = False,
+    job_context: str = "",
 ) -> list[dict]:
     resume_uploaded = await upload_resume(
         page,
@@ -642,6 +742,29 @@ async def fill_safe(
         logger.info("Uploaded resume into the application resume/CV field.")
 
     deterministic_filled = []
+    for field in fields:
+        if field.get("kind") != "resume_upload":
+            continue
+        locator = _field_locator(page, field)
+        try:
+            attached_filename = await locator.evaluate(
+                "element => element.files?.[0]?.name || ''"
+            )
+        except PlaywrightError:
+            continue
+        if (
+            attached_filename
+            and Path(attached_filename).name.casefold()
+            == Path(resume_filename).name.casefold()
+        ):
+            deterministic_filled.append({
+                "index": field["index"],
+                "label": field["label"],
+                "name": field.get("name", ""),
+                "value": attached_filename,
+                "source": "resume_upload",
+            })
+
     radio_filled = await _fill_verified_radio_answers(page, profile)
     await accept_terms_checkboxes(page)
     deterministic_filled.extend(radio_filled)
@@ -657,6 +780,13 @@ async def fill_safe(
         if country_code_answer:
             answer = country_code_answer
         if not isinstance(answer, str) or not answer.strip():
+            continue
+        answer = _normalize_country_answer(field, answer)
+        if _profile_contains_secret(answer, profile):
+            continue
+        if _is_phone_field(field) and not is_valid_phone_number(answer):
+            continue
+        if _is_website_field(field) and not _is_valid_website(answer):
             continue
         locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
@@ -733,6 +863,8 @@ async def fill_safe(
             )
         except LLMError as error:
             logger.warning("Vision mapping unavailable; continuing without it: %s", error)
+            if mapping_warnings is not None:
+                mapping_warnings.append(f"Vision mapping unavailable: {error}")
             return {}
 
     async def text_mapping():
@@ -740,6 +872,8 @@ async def fill_safe(
             return await map_fields_with_llm(mapping_fields, resume_text, profile)
         except LLMError as error:
             logger.warning("Text/DOM mapping supplement failed: %s", error)
+            if mapping_warnings is not None:
+                mapping_warnings.append(f"Text/DOM mapping failed: {error}")
             return {}
 
     answers, text_answers = await asyncio.gather(
@@ -748,6 +882,24 @@ async def fill_safe(
     )
     for index, value in text_answers.items():
         answers.setdefault(index, value)
+    generated_answers = {}
+    if allow_generated_answers:
+        unmatched_fields = [
+            field for field in mapping_fields if field["index"] not in answers
+        ]
+        try:
+            generated_answers = await generate_unmatched_answers(
+                unmatched_fields,
+                resume_text,
+                profile,
+                job_context,
+            )
+        except LLMError as error:
+            logger.warning("Generated answer mapping failed: %s", error)
+            if mapping_warnings is not None:
+                mapping_warnings.append(f"Generated answer mapping failed: {error}")
+        for index, generated in generated_answers.items():
+            answers.setdefault(index, generated["value"])
     logger.info(
         "Field mapping completed: %d of %d fields mapped",
         len(answers),
@@ -770,6 +922,13 @@ async def fill_safe(
         if country_code_answer:
             answer = country_code_answer
         if answer is None:
+            continue
+        answer = _normalize_country_answer(field, answer)
+        if _profile_contains_secret(answer, profile):
+            continue
+        if _is_phone_field(field) and not is_valid_phone_number(answer):
+            continue
+        if _is_website_field(field) and not _is_valid_website(answer):
             continue
         if field.get("type") == "tel" or re.search(
             r"\b(?:phone|telephone|mobile)\b",
@@ -827,14 +986,23 @@ async def fill_safe(
                 logger.warning("Could not fill field %r: %s", field["label"], error)
                 continue
 
-        _learn_field_answer(field, answer, profile)
-        filled.append({
+        generated = generated_answers.get(field["index"])
+        if not generated:
+            _learn_field_answer(field, answer, profile)
+        answer_record = {
             "index": field["index"],
             "label": field["label"],
             "name": field.get("name", ""),
             "value": answer,
             "keys": _field_cache_keys(field),
-        })
+        }
+        if generated:
+            answer_record.update({
+                "source": "llm_generated",
+                "question": field.get("label") or field.get("context") or field.get("name") or "",
+                "evidence": generated["evidence"],
+            })
+        filled.append(answer_record)
 
     if all(field.get("frame_index", 0) == 0 for field in fields):
         await _repair_invalid_fields(page, fields, answers, profile)
@@ -847,11 +1015,20 @@ async def page_is_valid(page: Page) -> tuple[bool, list[str]]:
           + 'textarea:not([disabled]),select:not([disabled]),[role="combobox"]:not([disabled])'
         )].filter(el => {
           const visible = !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+          const radioGroup = el.type === 'radio'
+            ? [...(el.form || document).querySelectorAll('input[type="radio"]')]
+                .filter(control => control.name === el.name)
+            : [];
+          const radioGroupChecked = el.type === 'radio'
+            && (el.name ? radioGroup.some(control => control.checked) : el.checked);
           const requiredEmpty = el.required && (
-            el.tagName === 'SELECT' ? el.selectedIndex <= 0 : !String(el.value || '').trim()
+            el.type === 'checkbox' ? !el.checked
+            : el.type === 'radio' ? !radioGroupChecked
+            : el.tagName === 'SELECT' ? el.selectedIndex <= 0
+            : !String(el.value || '').trim()
           );
           const roleRequiredEmpty = el.getAttribute('aria-required') === 'true'
-            && !String(el.value || el.textContent || '').trim();
+            && (el.type === 'checkbox' ? !el.checked : !String(el.value || el.textContent || '').trim());
           return visible && (requiredEmpty || roleRequiredEmpty || el.matches(':invalid'));
         }).map(el => (el.labels?.[0]?.innerText || el.getAttribute('aria-label')
           || el.name || el.id || el.placeholder || 'Unnamed field').replace(/\\s+/g,' ').trim())"""

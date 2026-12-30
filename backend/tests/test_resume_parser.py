@@ -3,7 +3,10 @@ import unittest
 from backend.services.resume_parser import (
     extract_portal_password,
     merge_profile,
+    merge_supporting_profile,
     profile,
+    redact_profile_secrets,
+    redact_portal_password,
     supporting_profile,
 )
 
@@ -16,6 +19,46 @@ class ResumeProfileExtractionTests(unittest.TestCase):
         )
         self.assertEqual(supporting["gender"], "Female")
         self.assertEqual(supporting["disability"], "No")
+
+    def test_keeps_nationality_distinct_from_country_of_residence(self):
+        supporting = supporting_profile(
+            "Q1. What is your nationality?\nA. Indian"
+        )
+
+        self.assertEqual(supporting["nationality"], "Indian")
+        self.assertNotIn("country", supporting)
+
+    def test_rejects_non_numeric_phone_answers(self):
+        parsed = supporting_profile(
+            "Q2. What is your phone number?\nA. Indian"
+        )
+        merged = merge_supporting_profile(
+            "",
+            {"phone": "Indian"},
+        )
+
+        self.assertNotIn("phone", parsed)
+        self.assertNotIn("phone", merged)
+
+    def test_redacts_portal_passwords_from_profile_answers_and_cache(self):
+        password = "PortalSecret@123"
+        profile_data = {
+            "portal_password": password,
+            "website": password,
+            "_application_answers": {
+                "website": password,
+                "safe answer": "Hyderabad, India",
+            },
+        }
+
+        redacted = redact_profile_secrets(profile_data, [password])
+
+        self.assertNotIn("website", redacted)
+        self.assertEqual(
+            redacted["_application_answers"],
+            {"safe answer": "Hyderabad, India"},
+        )
+        self.assertEqual(profile_data["website"], password)
 
     def test_extracts_state_as_region_alias(self):
         supporting = supporting_profile(
@@ -50,6 +93,27 @@ class ResumeProfileExtractionTests(unittest.TestCase):
         self.assertEqual(supporting["linkedin_url"], "https://linkedin.com/in/example")
         self.assertEqual(supporting["github_url"], "https://github.com/example")
 
+    def test_normalizes_linkedin_profile_link_labels(self):
+        supporting = supporting_profile(
+            "LinkedIn profile link: https://linkedin.com/in/example"
+        )
+
+        self.assertEqual(
+            supporting["linkedin_url"],
+            "https://linkedin.com/in/example",
+        )
+
+    def test_reparses_saved_supporting_profile_to_fill_new_canonical_fields(self):
+        supporting = merge_supporting_profile(
+            "LinkedIn profile link: https://linkedin.com/in/example",
+            {"linkedin_profile_link": "https://linkedin.com/in/example"},
+        )
+
+        self.assertEqual(
+            supporting["linkedin_url"],
+            "https://linkedin.com/in/example",
+        )
+
     def test_extracts_password_from_pdf_style_text(self):
         cases = (
             "Portal Password: Joshua@123",
@@ -64,6 +128,19 @@ class ResumeProfileExtractionTests(unittest.TestCase):
                  else "Milton@2026" if text.startswith("Account")
                  else "Application@456"),
             )
+
+    def test_extracts_password_for_all_logins_qa_and_redacts_it(self):
+        password = "OnlyForPortal@456"
+        text = f"Q56. Password for all logins.\nA. {password}"
+
+        supporting = supporting_profile(text)
+
+        self.assertEqual(supporting["portal_password"], password)
+        self.assertNotIn("password_for_all_logins", supporting)
+        self.assertEqual(extract_portal_password({}, text), password)
+        redacted = redact_portal_password(text, password)
+        self.assertNotIn(password, redacted)
+        self.assertIn("A. [REDACTED]", redacted)
 
     def test_resolves_password_from_profile_or_pdf_text(self):
         self.assertEqual(
@@ -117,8 +194,9 @@ Cloud Developer
         parsed = profile(self.resume_text)
 
         self.assertEqual(parsed["full_name"], "Avery Jordan")
-        self.assertEqual(parsed["first_name"], "Avery")
-        self.assertEqual(parsed["last_name"], "Jordan")
+        self.assertIsNone(parsed["first_name"])
+        self.assertIsNone(parsed["last_name"])
+        self.assertIsNone(parsed["name_parts_source"])
         self.assertEqual(parsed["email"], "avery@example.com")
         self.assertEqual(parsed["phone"], "+1 (555) 010-2345")
         self.assertEqual(
@@ -144,14 +222,75 @@ Cloud Developer
             },
         )
 
-        self.assertEqual(parsed["first_name"], "Updated")
-        self.assertEqual(parsed["last_name"], "Candidate")
+        self.assertIsNone(parsed["first_name"])
+        self.assertIsNone(parsed["last_name"])
         self.assertEqual(parsed["email"], "reviewed@example.com")
         self.assertEqual(
             parsed["skills"],
             ["Reviewed Skill", "Python", "TypeScript", "FastAPI", "Azure", "AWS"],
         )
         self.assertTrue(parsed["experience"])
+
+    def test_merge_profile_keeps_reviewed_name_parts(self):
+        parsed = merge_profile(
+            self.resume_text,
+            {
+                "full_name": "Joshua Milton Kokkelagadda",
+                "first_name": "Joshua Milton",
+                "last_name": "Kokkelagadda",
+                "name_parts_source": "reviewed",
+            },
+        )
+
+        self.assertEqual(parsed["full_name"], "Joshua Milton Kokkelagadda")
+        self.assertEqual(parsed["first_name"], "Joshua Milton")
+        self.assertEqual(parsed["last_name"], "Kokkelagadda")
+        self.assertEqual(parsed["name_parts_source"], "reviewed")
+
+    def test_extracts_only_explicitly_labeled_name_parts(self):
+        parsed = profile(
+            "First Name: Joshua Milton\n"
+            "Last Name: Kokkelagadda\n"
+            "joshuamilton0312@gmail.com"
+        )
+
+        self.assertEqual(parsed["full_name"], "Joshua Milton Kokkelagadda")
+        self.assertEqual(parsed["first_name"], "Joshua Milton")
+        self.assertEqual(parsed["last_name"], "Kokkelagadda")
+        self.assertEqual(parsed["name_parts_source"], "labeled")
+
+    def test_merge_profile_discards_unreviewed_legacy_name_parts(self):
+        parsed = merge_profile(
+            "Kokkelagadda Joshua Milton\n",
+            {
+                "full_name": "Kokkelagadda Joshua Milton",
+                "first_name": "Kokkelagadda",
+                "last_name": "Joshua Milton",
+            },
+        )
+
+        self.assertEqual(parsed["full_name"], "Kokkelagadda Joshua Milton")
+        self.assertIsNone(parsed["first_name"])
+        self.assertIsNone(parsed["last_name"])
+
+    def test_supporting_full_name_is_not_split_without_labeled_parts(self):
+        supporting = supporting_profile(
+            "Q1. What is your full name?\nA. Kokkelagadda Joshua Milton"
+        )
+
+        self.assertEqual(supporting["full_name"], "Kokkelagadda Joshua Milton")
+        self.assertNotIn("first_name", supporting)
+        self.assertNotIn("last_name", supporting)
+
+    def test_supporting_document_extracts_explicitly_labeled_name_parts(self):
+        supporting = supporting_profile(
+            "Q1. What is your first name?\nA. Joshua Milton\n"
+            "Q2. What is your last name?\nA. Kokkelagadda"
+        )
+
+        self.assertEqual(supporting["first_name"], "Joshua Milton")
+        self.assertEqual(supporting["last_name"], "Kokkelagadda")
+        self.assertEqual(supporting["name_parts_source"], "labeled")
 
 
 if __name__ == "__main__":

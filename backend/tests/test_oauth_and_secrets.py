@@ -20,6 +20,7 @@ class OAuthAndSecretTests(unittest.IsolatedAsyncioTestCase):
             GOOGLE_CLIENT_SECRET="client-secret",
             GOOGLE_REDIRECT_URI="http://localhost:8001/callback",
             GOOGLE_GMAIL_SCOPES=GOOGLE_GMAIL_READONLY_SCOPE,
+            external_auth_hosts="accounts.google.com, login.microsoftonline.com",
         )
         self.assertEqual(configured.google_oauth_client_id, "client-id")
         self.assertEqual(configured.google_oauth_client_secret, "client-secret")
@@ -28,6 +29,14 @@ class OAuthAndSecretTests(unittest.IsolatedAsyncioTestCase):
             "http://localhost:8001/callback",
         )
         self.assertEqual(configured.google_gmail_scopes, GOOGLE_GMAIL_READONLY_SCOPE)
+        self.assertEqual(
+            configured.external_auth_host_allowlist,
+            {"accounts.google.com", "login.microsoftonline.com"},
+        )
+        self.assertEqual(
+            Settings(_env_file=None).external_auth_host_allowlist,
+            {"accounts.google.com"},
+        )
 
         original_settings = (
             settings.google_oauth_client_id,

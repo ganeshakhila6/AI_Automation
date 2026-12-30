@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import logging
 import mimetypes
+import os
 import re
 import hashlib
 import base64
@@ -23,7 +24,7 @@ from backend.config import (
     settings,
 )
 from backend.database.postgres import db, initialize
-from backend.browser.fill import advance_if_page_valid, fill_safe, upload_resume
+from backend.browser.fill import advance_if_page_valid, fill_safe, page_is_valid, upload_resume
 from backend.browser.form_inspector import (
     accept_location_permission_prompt,
     accept_data_privacy_agreement,
@@ -35,12 +36,19 @@ from backend.browser.form_inspector import (
     submit_registration_form,
     fill_one_time_code,
     has_authentication_gate,
+    has_authentication_choice,
+    click_sign_in_choice,
+    click_alternative_auth_action,
+    click_rejected_login_fallback,
+    has_account_creation_form,
     has_login_failure,
     click_account_creation_action,
+    click_guest_application_action,
     click_authentication_submit,
     has_cookie_consent_banner,
     has_one_time_code_input,
     has_application_fields,
+    is_allowed_external_auth_host,
     accept_cookie_consent,
     inspect,
     open_application_form,
@@ -53,12 +61,18 @@ from backend.browser.portal_detector import detect
 from backend.services.resume_parser import (
     extract,
     extract_portal_password,
+    is_valid_phone_number,
     merge_profile,
+    merge_supporting_profile,
     profile,
+    redact_profile_secrets,
+    redact_portal_password,
     supporting_profile as supporting_profile_from_text,
 )
 from backend.services.document_cache import cache_document, get_cached_document
 from backend.services.field_mapper import LLMError, _field_is_excluded
+from backend.services.supporting_answer_document import append_application_answers
+from backend.uvicorn_loop import supports_playwright_subprocesses
 from backend.services.portal_credentials import (
     decrypt_password,
     default_password,
@@ -86,6 +100,7 @@ from backend.services.portal_credentials import decrypt_secret, encrypt_secret
 
 logger = logging.getLogger(__name__)
 browser_sessions: dict[str, tuple[Playwright, Browser, Page]] = {}
+browser_cleanup_tasks: set[asyncio.Task[None]] = set()
 queued_application_ids: set[str] = set()
 running_application_ids: set[str] = set()
 MANUAL_SUBMISSION_STATUSES = {
@@ -94,6 +109,52 @@ MANUAL_SUBMISSION_STATUSES = {
     "Awaiting final approval",
     "Requires manual intervention",
 }
+PORTAL_OUTAGE_PATTERN = re.compile(
+    r"\b(?:temporarily down|temporarily unavailable|under maintenance|maintenance mode|"
+    r"we'll be back soon|we will be back soon)\b",
+    re.IGNORECASE,
+)
+
+
+def _portal_reports_outage(visible_text: str) -> bool:
+    return PORTAL_OUTAGE_PATTERN.search(visible_text) is not None
+
+
+def _application_failure_detail(error: Exception) -> str:
+    message = str(error).strip() or "The exception did not include an error message."
+    return f"Playwright failed to prepare this page ({type(error).__name__}): {message}"
+
+
+async def _close_browser_session(
+    playwright: Playwright,
+    browser: Browser,
+    page: Page,
+) -> None:
+    if not page.is_closed():
+        try:
+            await page.close()
+        except Exception:
+            logger.exception("Could not close Playwright page")
+    try:
+        if browser.is_connected():
+            await browser.close()
+    except Exception:
+        logger.exception("Could not close Playwright browser")
+    try:
+        await playwright.stop()
+    except Exception:
+        logger.exception("Could not stop Playwright driver")
+
+
+def _release_browser_session(application_id: str) -> None:
+    session = browser_sessions.pop(application_id, None)
+    if not session:
+        return
+    task = asyncio.create_task(_close_browser_session(*session))
+    browser_cleanup_tasks.add(task)
+    task.add_done_callback(browser_cleanup_tasks.discard)
+
+
 @asynccontextmanager
 async def lifespan(app):
     await initialize()
@@ -119,13 +180,13 @@ async def lifespan(app):
     try:
         yield
     finally:
-        await db.close()
         sessions = list(browser_sessions.values())
         browser_sessions.clear()
         for playwright, browser, _ in sessions:
-            if browser.is_connected():
-                await browser.close()
-            await playwright.stop()
+            await _close_browser_session(playwright, browser, _)
+        if browser_cleanup_tasks:
+            await asyncio.gather(*tuple(browser_cleanup_tasks))
+        await db.close()
 app=FastAPI(title="Job Application Assistant",version="0.1.0",lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
@@ -243,7 +304,11 @@ async def health():
         postgres = True
     except Exception:
         postgres = False
-    return {"status":"ok" if postgres else "degraded","postgres":postgres}
+    return {
+        "status": "ok" if postgres else "degraded",
+        "postgres": postgres,
+        "playwright_subprocess_ready": supports_playwright_subprocesses(),
+    }
 @app.post('/api/session/login')
 async def session_login(body:SessionLogin,request:Request,response:Response):
     email = body.email.strip().casefold()
@@ -1213,6 +1278,108 @@ def queue_application(aid: str, background: BackgroundTasks) -> bool:
     return True
 
 
+supporting_document_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _persist_generated_supporting_answers(
+    document_id: str,
+    candidate_id: str,
+    generated_answers: list[dict],
+) -> int:
+    if not generated_answers:
+        return 0
+    lock = supporting_document_locks.setdefault(document_id, asyncio.Lock())
+    async with lock:
+        document = await db.supporting_documents.find_one({
+            "document_id": document_id,
+            "candidate_id": candidate_id,
+        })
+        if not document:
+            raise RuntimeError("The supporting document was not found for this candidate.")
+        stored_file = await db.get_document_file("supporting", document_id)
+        if not stored_file:
+            raise RuntimeError("The supporting document file could not be loaded.")
+
+        file_data = stored_file.get("file_data")
+        file_path = stored_file.get("file_path") or document.get("file_path")
+        if not file_data and file_path and Path(file_path).is_file():
+            file_data = Path(file_path).read_bytes()
+        if not file_data:
+            raise RuntimeError("The supporting document has no readable file data.")
+
+        original_text = document.get("extracted_text") or stored_file.get("extracted_text") or ""
+        updated_file, appended_text = append_application_answers(
+            bytes(file_data),
+            stored_file.get("original_filename") or document.get("original_filename") or "",
+            generated_answers,
+            original_text,
+        )
+        if not appended_text:
+            return 0
+
+        updated_text = f"{original_text.rstrip()}\n\n{appended_text}".strip()
+        parsed_profile = dict(document.get("parsed_profile") or {})
+        parsed_profile.update(supporting_profile_from_text(appended_text))
+        parsed_profile["supporting_document_text"] = updated_text
+
+        replaced_file = False
+        temporary_path = None
+        target_path = Path(file_path) if file_path else None
+        try:
+            if target_path and target_path.is_file():
+                temporary_path = target_path.with_name(
+                    f"{target_path.name}.{uuid4().hex}.tmp"
+                )
+                temporary_path.write_bytes(updated_file)
+                os.replace(temporary_path, target_path)
+                replaced_file = True
+            update_result = await db.supporting_documents.update_one(
+                {"document_id": document_id, "candidate_id": candidate_id},
+                {"$set": {
+                    "file_data": updated_file,
+                    "extracted_text": updated_text,
+                    "parsed_profile": parsed_profile,
+                }},
+            )
+            if not update_result or update_result.matched_count != 1:
+                raise RuntimeError("The supporting document could not be updated.")
+        except Exception:
+            if replaced_file and target_path:
+                rollback_path = target_path.with_name(
+                    f"{target_path.name}.{uuid4().hex}.rollback"
+                )
+                try:
+                    rollback_path.write_bytes(bytes(file_data))
+                    os.replace(rollback_path, target_path)
+                except OSError:
+                    logger.exception(
+                        "Could not roll back supporting document file %s",
+                        document_id,
+                    )
+                finally:
+                    rollback_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if temporary_path:
+                temporary_path.unlink(missing_ok=True)
+
+        await cache_document(
+            "supporting",
+            document_id,
+            candidate_id,
+            {
+                "document_id": document_id,
+                "original_filename": (
+                    stored_file.get("original_filename")
+                    or document.get("original_filename")
+                ),
+                "extracted_text": updated_text,
+                "parsed_profile": parsed_profile,
+            },
+        )
+        return len(re.findall(r"(?im)^Q\d+\.\s", appended_text))
+
+
 async def run_application(aid:str):
     queued_application_ids.discard(aid)
     if aid in running_application_ids:
@@ -1295,33 +1462,103 @@ async def _run_application(aid:str):
             })
             if not supporting_document and not cached_supporting:
                 raise RuntimeError("The supporting candidate DOCX could not be found.")
-            if cached_supporting:
-                supporting_text = cached_supporting.get("extracted_text") or ""
-                supporting_profile_data = cached_supporting.get("parsed_profile") or {}
-            elif supporting_document:
+            if supporting_document:
                 supporting_text = supporting_document.get("extracted_text") or ""
-                supporting_profile_data = (
-                    supporting_document.get("parsed_profile")
-                    or supporting_profile_from_text(supporting_text)
+                supporting_profile_data = merge_supporting_profile(
+                    supporting_text,
+                    supporting_document.get("parsed_profile") or {},
                 )
-        candidate_source_text = "RESUME:\n" + resume_text
+            elif cached_supporting:
+                supporting_text = cached_supporting.get("extracted_text") or ""
+                supporting_profile_data = merge_supporting_profile(
+                    supporting_text,
+                    cached_supporting.get("parsed_profile") or {},
+                )
+        raw_candidate_source_text = "RESUME:\n" + resume_text
         if supporting_text:
-            candidate_source_text += "\n\nSUPPORTING CANDIDATE DOCX:\n" + supporting_text
-        resume_profile.update({
-            key: value
-            for key, value in supporting_profile_data.items()
-            if value not in (None, "")
-        })
+            raw_candidate_source_text += (
+                "\n\nSUPPORTING CANDIDATE DOCUMENT:\n" + supporting_text
+            )
         candidate = await db.candidates.find_one({
             "candidate_id": a["candidate_id"],
         })
+        candidate_profile = (
+            candidate.get("structured_profile") or {}
+            if candidate
+            else {}
+        )
+        supporting_document_password = extract_portal_password(
+            supporting_profile_data,
+            supporting_text,
+        )
+        portal_password_values = [
+            supporting_document_password,
+            extract_portal_password(resume_profile, resume_text),
+            extract_portal_password(candidate_profile),
+        ]
+        portal_password_values = list(dict.fromkeys(
+            value for value in portal_password_values if value
+        ))
+        candidate_portal_password = next(
+            iter(portal_password_values),
+            None,
+        )
+        profile_secret_values = list(portal_password_values)
+        for source in (resume_profile, supporting_profile_data, candidate_profile):
+            profile_secret_values.extend(
+                str(value).strip()
+                for key, value in source.items()
+                if re.search(r"(?:password|passwd|passcode|secret)", str(key), re.I)
+                and isinstance(value, str)
+                and value.strip()
+            )
+        profile_secret_values = list(dict.fromkeys(profile_secret_values))
+        candidate_source_text = redact_portal_password(
+            raw_candidate_source_text,
+        )
+        for secret in profile_secret_values:
+            candidate_source_text = redact_portal_password(
+                candidate_source_text,
+                secret,
+            )
+        credential_profile_keys = {
+            str(key)
+            for source in (
+                resume_profile,
+                supporting_profile_data,
+                candidate_profile,
+            )
+            for key in source
+            if re.search(r"(?:password|passwd|passcode)", str(key), re.I)
+        }
+        for key in credential_profile_keys:
+            resume_profile.pop(key, None)
+        resume_profile.update({
+            key: value
+            for key, value in supporting_profile_data.items()
+            if key not in credential_profile_keys
+            and key not in {"supporting_document", "supporting_document_text"}
+            and value not in (None, "")
+        })
         if candidate:
-            candidate_profile = candidate.get("structured_profile") or {}
+            name_parts_source = candidate_profile.get("name_parts_source")
             resume_profile.update({
                 key: value
                 for key, value in candidate_profile.items()
-                if key != "supporting_document" and value not in (None, "")
+                if key not in {
+                    "supporting_document",
+                    "supporting_document_text",
+                    *credential_profile_keys,
+                }
+                and (
+                    key not in {"first_name", "last_name"}
+                    or name_parts_source in ("labeled", "reviewed")
+                )
+                and value not in (None, "")
             })
+
+        if not is_valid_phone_number(resume_profile.get("phone")):
+            resume_profile.pop("phone", None)
 
         application_answer_cache = resume_profile.get("_application_answers")
         if not isinstance(application_answer_cache, dict):
@@ -1357,6 +1594,8 @@ async def _run_application(aid:str):
             for mapped_answer in previous_application.get("mapped_answers") or []:
                 if not isinstance(mapped_answer, dict):
                     continue
+                if mapped_answer.get("source") == "llm_generated":
+                    continue
                 value = mapped_answer.get("value")
                 if not isinstance(value, str) or not value.strip():
                     continue
@@ -1376,6 +1615,11 @@ async def _run_application(aid:str):
                     ).strip()
                     if normalized_key:
                         application_answer_cache.setdefault(normalized_key, value.strip())
+
+        resume_profile = redact_profile_secrets(
+            resume_profile,
+            profile_secret_values,
+        )
 
         playwright = await async_playwright().start()
         try:
@@ -1429,6 +1673,25 @@ async def _run_application(aid:str):
         await context.route("**/*", guard_navigation)
         await context.grant_permissions(["geolocation"])
         page = await context.new_page()
+        if not settings.playwright_headless:
+            try:
+                maximize_session = await context.new_cdp_session(page)
+                try:
+                    window = await maximize_session.send("Browser.getWindowForTarget")
+                    await maximize_session.send(
+                        "Browser.setWindowBounds",
+                        {
+                            "windowId": window["windowId"],
+                            "bounds": {"windowState": "maximized"},
+                        },
+                    )
+                finally:
+                    await maximize_session.detach()
+            except PlaywrightError as error:
+                logger.warning(
+                    "Could not maximize Playwright Chromium window: %s",
+                    error,
+                )
         navigation_error = None
         for attempt in range(2):
             if page.is_closed():
@@ -1464,6 +1727,20 @@ async def _run_application(aid:str):
         await accept_location_permission_prompt(page)
         try:
             visible_text = await page.locator("body").inner_text(timeout=1500)
+            if _portal_reports_outage(visible_text):
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Failed",
+                        "error_details": (
+                            "The job portal reports that it is temporarily down or "
+                            "under maintenance. Try again when the portal is available; "
+                            "no application details were entered or submitted."
+                        ),
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                return
             if re.search(r"\b0\s+jobs?\b", visible_text, re.I):
                 await db.applications.update_one(
                     {"application_id": aid},
@@ -1542,6 +1819,12 @@ async def _run_application(aid:str):
             ]
             for candidate in candidates:
                 try:
+                    if await has_account_creation_form(candidate):
+                        return candidate
+                except PlaywrightError:
+                    continue
+            for candidate in candidates:
+                try:
                     candidate_fields = await wait_for_application_fields(
                         candidate,
                         timeout_ms=750,
@@ -1551,7 +1834,7 @@ async def _run_application(aid:str):
                 except PlaywrightError:
                     continue
             for candidate in candidates:
-                if candidate is not current_page:
+                if candidate is not current_page and is_application_host(candidate):
                     try:
                         if await has_authentication_gate(candidate):
                             return candidate
@@ -1697,11 +1980,223 @@ async def _run_application(aid:str):
                 return None, "Gmail verification-link lookup was unavailable."
             return None, "The verification page closed before the link could be opened."
 
-        async def wait_for_login_with_otp(current_page: Page) -> bool:
+        async def wait_for_login_with_otp(
+            current_page: Page,
+            email: str,
+            external_password: str,
+        ) -> bool:
             otp_attempted = False
             signup_stage_fingerprints: set[str] = set()
+            external_signin_notice_sent = False
+            external_credentials_rejected = False
+
+            async def try_complete_otp(otp_page: Page) -> tuple[bool, bool]:
+                nonlocal otp_attempted
+                if (
+                    otp_attempted
+                    or not await has_one_time_code_input(otp_page)
+                ):
+                    return False, False
+
+                otp_attempted = True
+                code, request_id, manual_message = await wait_for_candidate_otp(
+                    otp_page
+                )
+                completed = False
+                if code:
+                    try:
+                        code_filled = await fill_one_time_code(otp_page, code)
+                    except PlaywrightError as error:
+                        logger.warning(
+                            "Could not fill OTP for application %s (%s)",
+                            aid,
+                            type(error).__name__,
+                        )
+                        code_filled = False
+                    if code_filled:
+                        if request_id:
+                            await db.update_otp_request_status(
+                                request_id,
+                                "code_filled",
+                                datetime.now(timezone.utc),
+                            )
+                        try:
+                            code_submitted = await submit_one_time_code(otp_page)
+                        except PlaywrightError as error:
+                            logger.warning(
+                                "Could not submit OTP for application %s (%s)",
+                                aid,
+                                type(error).__name__,
+                            )
+                            code_submitted = False
+                        if code_submitted:
+                            await otp_page.wait_for_timeout(1500)
+                            if not await has_authentication_gate(otp_page):
+                                completed = True
+                            else:
+                                manual_message = (
+                                    "The Gmail code was entered, but the portal still "
+                                    "requires manual verification."
+                                )
+                        else:
+                            manual_message = (
+                                "The Gmail code was entered, but no safe verification "
+                                "button was identified. Complete sign-in manually."
+                            )
+                    else:
+                        manual_message = (
+                            "The portal's verification field did not match the retrieved "
+                            "code. Complete sign-in manually."
+                        )
+                        if request_id:
+                            await db.update_otp_request_status(
+                                request_id,
+                                "field_mismatch",
+                                datetime.now(timezone.utc),
+                            )
+
+                await db.applications.update_one(
+                    {"application_id": aid},
+                    {"$set": {
+                        "application_status": "Completing login automatically",
+                        "error_details": manual_message,
+                        "updated_at": datetime.now(timezone.utc),
+                    }},
+                )
+                await otp_page.bring_to_front()
+                return True, completed
+
             while not current_page.is_closed():
                 try:
+                    external_auth_page = None
+                    if not is_application_host(current_page):
+                        if await has_authentication_gate(current_page):
+                            external_auth_page = current_page
+                        else:
+                            return True
+                    else:
+                        for candidate in reversed(list(context.pages)):
+                            if (
+                                candidate is current_page
+                                or candidate.is_closed()
+                                or is_application_host(candidate)
+                            ):
+                                continue
+                            if await has_authentication_gate(candidate):
+                                external_auth_page = candidate
+                                break
+                        if (
+                            external_auth_page is None
+                            and not await has_authentication_gate(current_page)
+                        ):
+                            return True
+
+                    if external_auth_page is not None:
+                        external_host = (
+                            urlparse(external_auth_page.url).hostname or ""
+                        ).casefold().rstrip(".")
+                        external_host_allowed = is_allowed_external_auth_host(
+                            external_host,
+                            settings.external_auth_host_allowlist,
+                        )
+                        if external_host_allowed:
+                            otp_detected, otp_completed = await try_complete_otp(
+                                external_auth_page
+                            )
+                            if otp_detected:
+                                external_signin_notice_sent = True
+                                if otp_completed:
+                                    return True
+                                await current_page.wait_for_timeout(500)
+                                continue
+
+                        if await has_login_failure(external_auth_page):
+                            if not external_credentials_rejected:
+                                external_credentials_rejected = True
+                                alternate_signin_selected = (
+                                    external_host_allowed
+                                    and await click_alternative_auth_action(
+                                        external_auth_page
+                                    )
+                                )
+                                await db.applications.update_one(
+                                    {"application_id": aid},
+                                    {"$set": {
+                                        "application_status": "Awaiting manual sign-in",
+                                        "error_details": (
+                                            "The sign-in provider rejected the saved credentials. "
+                                            + (
+                                                "An alternate sign-in option was opened; complete "
+                                                "any passkey or verification prompt manually. "
+                                                "Supported Gmail codes will still be handled "
+                                                "automatically. "
+                                                if alternate_signin_selected
+                                                else "Use another sign-in method manually. "
+                                            )
+                                            + "Automation will not retry the rejected password "
+                                            "or create an account on the external identity provider."
+                                        ),
+                                        "updated_at": datetime.now(timezone.utc),
+                                    }},
+                                )
+                                external_signin_notice_sent = True
+                            await external_auth_page.bring_to_front()
+                            await current_page.wait_for_timeout(500)
+                            continue
+
+                        if (
+                            email
+                            and external_password
+                            and external_host_allowed
+                            and not external_credentials_rejected
+                        ):
+                            email_filled, password_filled = (
+                                await fill_portal_credentials(
+                                    external_auth_page,
+                                    email,
+                                    external_password,
+                                    expected_host=external_host,
+                                )
+                            )
+                            if email_filled or password_filled:
+                                await db.applications.update_one(
+                                    {"application_id": aid},
+                                    {"$set": {
+                                        "application_status": (
+                                            "Completing external sign-in"
+                                        ),
+                                        "error_details": (
+                                            "Entered the configured credentials on an "
+                                            "explicitly allowed sign-in host. Complete any "
+                                            "passkey, MFA, or CAPTCHA prompt manually."
+                                        ),
+                                        "updated_at": datetime.now(timezone.utc),
+                                    }},
+                                )
+                                external_signin_notice_sent = False
+                                await click_authentication_submit(external_auth_page)
+                                await external_auth_page.wait_for_timeout(750)
+                                continue
+
+                        if not external_signin_notice_sent:
+                            await db.applications.update_one(
+                                {"application_id": aid},
+                                {"$set": {
+                                    "application_status": "Awaiting manual sign-in",
+                                    "error_details": (
+                                        "An external sign-in page needs manual attention. "
+                                        "Credentials are entered only on the application "
+                                        "host or an exact host in EXTERNAL_AUTH_HOSTS. "
+                                        "Complete any passkey, MFA, or CAPTCHA prompt manually."
+                                    ),
+                                    "updated_at": datetime.now(timezone.utc),
+                                }},
+                            )
+                            external_signin_notice_sent = True
+                        await external_auth_page.bring_to_front()
+                        await current_page.wait_for_timeout(500)
+                        continue
+
                     try:
                         verification_text = await current_page.locator(
                             "body"
@@ -1753,20 +2248,23 @@ async def _run_application(aid:str):
                             current_page,
                             str(resume_profile.get("email") or "").strip(),
                             (
-                                extract_portal_password(resume_profile, candidate_source_text)
+                                candidate_portal_password
                                 or default_password(str(resume_profile.get("first_name") or ""))
                             ),
+                            expected_host=application_host,
                         )
                         await current_page.wait_for_timeout(1500)
                     await fill_generic_registration_fields(
                         current_page,
                         str(resume_profile.get("email") or "").strip(),
                         (
-                            extract_portal_password(resume_profile, candidate_source_text)
+                            candidate_portal_password
                             or default_password(str(resume_profile.get("first_name") or ""))
                         ),
                         str(resume_profile.get("full_name") or "").strip(),
                         str(resume_profile.get("date_of_birth") or "").strip(),
+                        expected_host=application_host,
+                        candidate_profile=resume_profile,
                     )
                     signup_step_visible = bool(
                         await current_page.locator(
@@ -1826,72 +2324,10 @@ async def _run_application(aid:str):
                     raise
                 if not await has_authentication_gate(current_page):
                     return True
-                if (
-                    not otp_attempted
-                    and await has_one_time_code_input(current_page)
-                ):
-                    otp_attempted = True
-                    code, request_id, manual_message = await wait_for_candidate_otp(
-                        current_page
-                    )
-                    if code:
-                        try:
-                            code_filled = await fill_one_time_code(current_page, code)
-                        except PlaywrightError as error:
-                            logger.warning(
-                                "Could not fill OTP for application %s (%s)",
-                                aid,
-                                type(error).__name__,
-                            )
-                            code_filled = False
-                        if code_filled:
-                            if request_id:
-                                await db.update_otp_request_status(
-                                    request_id,
-                                    "code_filled",
-                                    datetime.now(timezone.utc),
-                                )
-                            try:
-                                code_submitted = await submit_one_time_code(current_page)
-                            except PlaywrightError as error:
-                                logger.warning(
-                                    "Could not submit OTP for application %s (%s)",
-                                    aid,
-                                    type(error).__name__,
-                                )
-                                code_submitted = False
-                            if code_submitted:
-                                await current_page.wait_for_timeout(1500)
-                                if not await has_authentication_gate(current_page):
-                                    return True
-                                manual_message = (
-                                    "The Gmail code was entered, but the portal still requires "
-                                    "manual verification."
-                                )
-                            else:
-                                manual_message = (
-                                    "The Gmail code was entered, but no safe verification button "
-                                    "was identified. Complete sign-in manually."
-                                )
-                        else:
-                            manual_message = (
-                                "The portal's verification field did not match the retrieved code. "
-                                "Complete sign-in manually."
-                            )
-                            if request_id:
-                                await db.update_otp_request_status(
-                                    request_id,
-                                    "field_mismatch",
-                                    datetime.now(timezone.utc),
-                                )
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Completing login automatically",
-                            "error_details": manual_message,
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
-                    )
+                otp_detected, otp_completed = await try_complete_otp(current_page)
+                if otp_completed:
+                    return True
+                if otp_detected:
                     await current_page.bring_to_front()
                 try:
                     await current_page.wait_for_timeout(500)
@@ -1903,13 +2339,38 @@ async def _run_application(aid:str):
 
         if not await wait_for_manual_cookie_consent(page):
             return
+        job_page_host = (
+            (urlparse(page.url).hostname or "").casefold().rstrip(".")
+        )
         opened_page = await open_application_page(page)
         if opened_page is None:
             return
         page = opened_page
+        opened_host = (
+            (urlparse(page.url).hostname or "").casefold().rstrip(".")
+        )
+        application_host = (
+            job_page_host
+            if (
+                await has_authentication_gate(page)
+                and is_allowed_external_auth_host(
+                    opened_host,
+                    settings.external_auth_host_allowlist,
+                )
+            )
+            else opened_host
+        )
+
+        def is_application_host(candidate_page: Page) -> bool:
+            candidate_host = (
+                (urlparse(candidate_page.url).hostname or "").casefold().rstrip(".")
+            )
+            return bool(application_host and candidate_host == application_host)
+
         await dismiss_optional_save_progress_modal(page)
 
         async def continue_after_login_check(current_page: Page) -> tuple[bool, list[dict]]:
+            nonlocal candidate_source_text
             if not await wait_for_manual_cookie_consent(current_page):
                 return False, []
             manual_login_required, current_fields = (
@@ -1920,6 +2381,10 @@ async def _run_application(aid:str):
                 return False, []
             if not manual_login_required:
                 return True, current_fields
+
+            if await has_authentication_choice(current_page):
+                if await click_sign_in_choice(current_page):
+                    current_page = await select_live_application_page(current_page)
 
             portal_host = (urlparse(current_page.url).hostname or "").lower().rstrip(".")
             portal_credential = await db.get_portal_credential(
@@ -1937,16 +2402,33 @@ async def _run_application(aid:str):
             else:
                 stored_password = None
             password = (
-                extract_portal_password(resume_profile, candidate_source_text)
+                candidate_portal_password
                 or stored_password
                 or default_password(str(resume_profile.get("first_name") or ""))
             )
             password_source = (
                 "supporting_document"
-                if extract_portal_password(resume_profile, candidate_source_text)
+                if supporting_document_password
+                else "candidate_profile"
+                if candidate_portal_password
                 else "portal_credentials"
                 if portal_credential
                 else "generated_fallback"
+            )
+            external_password = (
+                ""
+                if password_source == "generated_fallback"
+                else password
+            )
+            sanitized_profile = redact_profile_secrets(
+                resume_profile,
+                [password],
+            )
+            resume_profile.clear()
+            resume_profile.update(sanitized_profile)
+            candidate_source_text = redact_portal_password(
+                candidate_source_text,
+                password,
             )
             logger.info(
                 "Portal credential prepared for application=%s host=%s source=%s",
@@ -1955,23 +2437,43 @@ async def _run_application(aid:str):
                 password_source,
             )
 
+            if not is_application_host(current_page):
+                await current_page.bring_to_front()
+                if not await wait_for_login_with_otp(
+                    current_page,
+                    email,
+                    external_password,
+                ):
+                    return False, []
+                return True, await wait_for_application_fields(
+                    current_page,
+                    timeout_ms=15000,
+                )
+
             email_filled, password_filled = await fill_portal_credentials(
                 current_page,
                 email,
                 password,
+                expected_host=application_host,
             )
             for live_page in list(context.pages):
-                if live_page is current_page or live_page.is_closed():
+                if (
+                    live_page is current_page
+                    or live_page.is_closed()
+                    or not is_application_host(live_page)
+                ):
                     continue
                 live_email_filled, live_password_filled = await fill_portal_credentials(
                     live_page,
                     email,
                     password,
+                    expected_host=application_host,
                 )
                 if not live_password_filled:
                     live_password_filled = await fill_registration_password_fields(
                         live_page,
                         password,
+                        expected_host=application_host,
                     )
                 email_filled = email_filled or live_email_filled
                 password_filled = password_filled or live_password_filled
@@ -1981,10 +2483,59 @@ async def _run_application(aid:str):
                 str(resume_profile.get("date_of_birth") or "").strip(),
             )
             credentials_filled = email_filled or password_filled
-            signup_attempted = False
+            fallback_action_attempted = False
+            registration_attempted = False
+            registration_submitted = False
+            registration_needs_manual_completion = False
+            account_creation_page_not_reached = False
+            credentials_rejected = False
             if current_page.is_closed():
                 await mark_page_closed("sign-in")
                 return False, []
+            if not credentials_filled and is_application_host(current_page):
+                if await click_guest_application_action(current_page):
+                    fallback_action_attempted = True
+                    await db.applications.update_one(
+                        {"application_id": aid},
+                        {"$set": {
+                            "application_status": "Continuing as guest",
+                            "error_details": (
+                                "Portal credentials could not be entered. The visible guest "
+                                "application route was selected; nothing was submitted."
+                            ),
+                            "updated_at": datetime.now(timezone.utc),
+                        }},
+                    )
+                    current_page = await select_live_application_page(current_page)
+                    await current_page.wait_for_timeout(750)
+                elif email and password and await click_account_creation_action(current_page):
+                    registration_attempted = True
+                    await db.applications.update_one(
+                        {"application_id": aid},
+                        {"$set": {
+                            "application_status": "Trying account registration",
+                            "error_details": (
+                                "Portal credentials could not be entered. The visible "
+                                "account-creation route is being tried; nothing was "
+                                "submitted to the job application."
+                            ),
+                            "updated_at": datetime.now(timezone.utc),
+                        }},
+                    )
+                    current_page = await select_live_application_page(current_page)
+                    await fill_generic_registration_fields(
+                        current_page,
+                        email,
+                        password,
+                        str(resume_profile.get("full_name") or "").strip(),
+                        str(resume_profile.get("date_of_birth") or "").strip(),
+                        expected_host=application_host,
+                        candidate_profile=resume_profile,
+                    )
+                    registration_submitted = await submit_registration_form(
+                        current_page
+                    )
+                    await current_page.wait_for_timeout(1500)
             if credentials_filled:
                 await click_authentication_submit(current_page, registration=False)
                 await current_page.wait_for_timeout(750)
@@ -1994,19 +2545,25 @@ async def _run_application(aid:str):
                     and await has_authentication_gate(current_page)
                     and await has_login_failure(current_page)
                 ):
-                    signup_attempted = True
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Trying account registration",
-                            "error_details": (
-                                "The login failed. The portal signup flow is being tried "
-                                "automatically with the saved password."
-                            ),
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
+                    credentials_rejected = True
+                    fallback_action_attempted = True
+                    fallback_action = await click_rejected_login_fallback(
+                        current_page
                     )
-                    if await click_account_creation_action(current_page):
+                    if fallback_action == "registration":
+                        registration_attempted = True
+                        await db.applications.update_one(
+                            {"application_id": aid},
+                            {"$set": {
+                                "application_status": "Trying account registration",
+                                "error_details": (
+                                    "The portal rejected the saved credentials. Its "
+                                    "account-creation form is being filled with available "
+                                    "candidate information; no job application was submitted."
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            }},
+                        )
                         current_page = await select_live_application_page(current_page)
                         await fill_generic_registration_fields(
                             current_page,
@@ -2014,12 +2571,103 @@ async def _run_application(aid:str):
                             password,
                             str(resume_profile.get("full_name") or "").strip(),
                             str(resume_profile.get("date_of_birth") or "").strip(),
+                            expected_host=application_host,
+                            candidate_profile=resume_profile,
                         )
-                        await submit_registration_form(current_page)
+                        registration_submitted = await submit_registration_form(
+                            current_page
+                        )
                         await current_page.wait_for_timeout(1500)
+                        if (
+                            not registration_submitted
+                            and not await has_one_time_code_input(current_page)
+                        ):
+                            registration_needs_manual_completion = True
+                            await db.applications.update_one(
+                                {"application_id": aid},
+                                {"$set": {
+                                    "application_status": "Registration needs manual completion",
+                                    "error_details": (
+                                        "The signup page was reached, but its required "
+                                        "fields or registration control could not be "
+                                        "completed from available candidate information. "
+                                        "Complete the remaining account fields manually; "
+                                        "the job application was not submitted."
+                                    ),
+                                    "updated_at": datetime.now(timezone.utc),
+                                }},
+                            )
+                    elif fallback_action == "alternative":
+                        await db.applications.update_one(
+                            {"application_id": aid},
+                            {"$set": {
+                                "application_status": "Trying another sign-in method",
+                                "error_details": (
+                                    "The portal rejected the saved credentials and an "
+                                    "alternate sign-in option was selected. Complete any "
+                                    "passkey or manual verification prompt; supported Gmail "
+                                    "codes will be handled automatically."
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            }},
+                        )
+                        current_page = await select_live_application_page(current_page)
+                        await current_page.wait_for_timeout(750)
+                    elif fallback_action == "guest":
+                        await db.applications.update_one(
+                            {"application_id": aid},
+                            {"$set": {
+                                "application_status": "Continuing as guest",
+                                "error_details": (
+                                    "The portal rejected the saved credentials, and no "
+                                    "account-creation or alternate sign-in route was "
+                                    "available. Its guest application route was selected; "
+                                    "nothing was submitted."
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            }},
+                        )
+                        current_page = await select_live_application_page(current_page)
+                        await current_page.wait_for_timeout(750)
+                    else:
+                        account_creation_page_not_reached = True
+                        await db.applications.update_one(
+                            {"application_id": aid},
+                            {"$set": {
+                                "application_status": "Awaiting manual sign-in",
+                                "error_details": (
+                                    "The portal rejected the saved credentials, but no "
+                                    "registration form appeared after the account-creation "
+                                    "option was selected. Complete account creation "
+                                    "manually; the rejected password will not be retried."
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            }},
+                        )
 
-                if not current_page.is_closed() and await has_authentication_gate(current_page):
-                    if not signup_attempted and await click_account_creation_action(current_page):
+                if (
+                    not current_page.is_closed()
+                    and not fallback_action_attempted
+                    and await has_authentication_gate(current_page)
+                    and not await has_one_time_code_input(current_page)
+                ):
+                    if await click_guest_application_action(current_page):
+                        fallback_action_attempted = True
+                        await db.applications.update_one(
+                            {"application_id": aid},
+                            {"$set": {
+                                "application_status": "Continuing as guest",
+                                "error_details": (
+                                    "Sign-in did not advance the portal. Its visible guest "
+                                    "application route was selected; nothing was submitted."
+                                ),
+                                "updated_at": datetime.now(timezone.utc),
+                            }},
+                        )
+                        current_page = await select_live_application_page(current_page)
+                        await current_page.wait_for_timeout(750)
+                    elif await click_account_creation_action(current_page):
+                        registration_attempted = True
                         current_page = await select_live_application_page(current_page)
                         await fill_generic_registration_fields(
                             current_page,
@@ -2027,36 +2675,87 @@ async def _run_application(aid:str):
                             password,
                             str(resume_profile.get("full_name") or "").strip(),
                             str(resume_profile.get("date_of_birth") or "").strip(),
+                            expected_host=application_host,
+                            candidate_profile=resume_profile,
                         )
-                        await submit_registration_form(current_page)
+                        registration_submitted = await submit_registration_form(
+                            current_page
+                        )
                         await current_page.wait_for_timeout(1500)
 
                 if password_filled:
-                    await db.save_portal_credential(
-                        a["candidate_id"],
-                        portal_host,
-                        email,
-                        encrypt_password(password),
-                        (
-                            signup_attempted
-                            and not await has_authentication_gate(current_page)
+                    account_created = (
+                        registration_attempted
+                        and registration_submitted
+                        and not await has_authentication_gate(current_page)
+                        and not await has_account_creation_form(current_page)
+                        and not await has_one_time_code_input(current_page)
+                    ) or bool((portal_credential or {}).get("account_created"))
+                    if not credentials_rejected or account_created:
+                        await db.save_portal_credential(
+                            a["candidate_id"],
+                            portal_host,
+                            email,
+                            encrypt_password(password),
+                            account_created,
                         )
-                        or bool((portal_credential or {}).get("account_created")),
-                    )
+            if registration_attempted and await has_login_failure(current_page):
+                registration_page_active = await has_account_creation_form(current_page)
+                verification_page_active = await has_one_time_code_input(current_page)
+                if not registration_page_active and not verification_page_active:
+                    registration_attempted = False
+                    account_creation_page_not_reached = True
             if await has_authentication_gate(current_page):
+                if registration_needs_manual_completion:
+                    authentication_status = "Registration needs manual completion"
+                    authentication_details = (
+                        "The signup page was reached, but its required fields or "
+                        "registration control could not be completed from available "
+                        "candidate information. Complete the remaining account fields "
+                        "manually; the job application was not submitted."
+                    )
+                elif registration_attempted:
+                    authentication_status = "Trying account registration"
+                    authentication_details = (
+                        "Account creation was started. Complete any remaining "
+                        "verification manually; supported Gmail codes are handled "
+                        "automatically."
+                    )
+                elif account_creation_page_not_reached:
+                    authentication_status = "Awaiting manual sign-in"
+                    authentication_details = (
+                        "The portal still shows a rejected sign-in instead of a registration "
+                        "or verification page. Complete account creation manually; the "
+                        "rejected password will not be retried."
+                    )
+                elif credentials_rejected:
+                    authentication_status = "Awaiting manual sign-in"
+                    authentication_details = (
+                        "The saved password was rejected. An alternate method was "
+                        "selected when available; complete any passkey or verification "
+                        "prompt manually. The rejected password will not be retried."
+                    )
+                else:
+                    authentication_status = "Completing login automatically"
+                    authentication_details = (
+                        "Portal credentials were submitted. Sign-in is being checked; "
+                        "Gmail OTP retrieval starts only when a portal code field appears. "
+                        "Complete external sign-in prompts manually."
+                    )
                 await db.applications.update_one(
                     {"application_id": aid},
                     {"$set": {
-                        "application_status": "Completing login automatically",
-                        "error_details": (
-                            "Credentials were submitted automatically. "
-                            "The portal login and optional Gmail OTP are being checked."
-                        ),
+                        "application_status": authentication_status,
+                        "error_details": authentication_details,
                         "updated_at": datetime.now(timezone.utc),
                     }},
                 )
             await current_page.bring_to_front()
-            if not await wait_for_login_with_otp(current_page):
+            if not await wait_for_login_with_otp(
+                current_page,
+                email,
+                external_password,
+            ):
                 await db.applications.update_one(
                     {"application_id": aid},
                     {"$set": {
@@ -2096,6 +2795,7 @@ async def _run_application(aid:str):
         try:
             filled = []
             llm_message = ""
+            mapping_warnings: list[str] = []
             fields = []
             observed_fields = {}
             visited_page_states = set()
@@ -2198,6 +2898,15 @@ async def _run_application(aid:str):
                     resume_path=str(resume_path),
                     resume_bytes=resume_bytes,
                     resume_filename=resume_filename,
+                    allow_generated_answers=bool(a.get("supporting_document_id")),
+                    job_context="\n".join(
+                        part
+                        for part in (
+                            f"Company: {a.get('company_name') or ''}".strip(),
+                            f"Role: {a.get('job_title') or ''}".strip(),
+                        )
+                        if part.split(":", 1)[-1].strip()
+                    ),
                 )
                 if page_filled:
                     filled.extend(page_filled)
@@ -2218,6 +2927,35 @@ async def _run_application(aid:str):
             filled = []
             llm_message = f" OpenAI unavailable: {error}"
         fields = list(observed_fields.values())
+        generated_answers = [
+            {
+                "question": item.get("question") or item.get("label") or "",
+                "answer": item.get("value") or "",
+            }
+            for item in filled
+            if item.get("source") == "llm_generated"
+        ]
+        if generated_answers and a.get("supporting_document_id"):
+            try:
+                saved_count = await _persist_generated_supporting_answers(
+                    a["supporting_document_id"],
+                    a["candidate_id"],
+                    generated_answers,
+                )
+                if saved_count:
+                    llm_message += (
+                        f" Saved {saved_count} generated answer(s) to the supporting "
+                        "document for future applications."
+                    )
+            except Exception as error:
+                logger.exception(
+                    "Could not save generated answers to supporting document %s",
+                    a["supporting_document_id"],
+                )
+                mapping_warnings.append(
+                    "Generated answers could not be saved to the supporting document "
+                    f"({type(error).__name__})."
+                )
         application_answer_cache = resume_profile.get("_application_answers")
         if isinstance(application_answer_cache, dict) and application_answer_cache:
             await db.candidates.update_one(
@@ -2275,9 +3013,16 @@ async def _run_application(aid:str):
         )
         await page.bring_to_front()
         authentication_remaining = await has_authentication_gate(page)
+        form_valid, invalid_fields = await page_is_valid(page)
+        if mapping_warnings:
+            llm_message += (
+                " Field-mapping warnings: "
+                + "; ".join(dict.fromkeys(mapping_warnings))
+                + "."
+            )
         status = (
             "Opened for manual entry"
-            if authentication_remaining or not filled
+            if authentication_remaining or not filled or not form_valid
             else "Ready for review"
         )
         if stop_reason.startswith("The portal is blocked by a cookie consent gate"):
@@ -2303,12 +3048,22 @@ async def _run_application(aid:str):
                 f"Found {len(fields)} fields and filled {len(filled)} with matching resume "
                 f"facts across {len(visited_page_states)} page state(s). Page validation completed"
                 + (f" and {advanced_pages} validated Next/Continue step(s) were opened." if advanced_pages else "; Next/Continue was not activated.")
+                + (
+                    f" Required fields still need attention: {', '.join(invalid_fields)}."
+                    if invalid_fields
+                    else ""
+                )
                 + (f" {stop_reason}" if stop_reason else "")
                 + f" Review the form; nothing was submitted.{llm_message}"
             )
         else:
             details = (
                 f"Found {len(fields)} fields, but none had a verified resume match. "
+                + (
+                    f" Required fields still need attention: {', '.join(invalid_fields)}."
+                    if invalid_fields
+                    else ""
+                )
                 + (stop_reason + " " if stop_reason else "")
                 + f"Nothing was submitted.{llm_message}"
             )
@@ -2327,32 +3082,22 @@ async def _run_application(aid:str):
         browser_sessions[aid] = (playwright, browser, page)
 
         def release_browser_session():
-            session = browser_sessions.pop(aid, None)
-            if session:
-                session_playwright, session_browser, session_page = session
-                async def close_session():
-                    try:
-                        if not session_page.is_closed():
-                            await session_page.close()
-                    except Exception:
-                        pass
-                    try:
-                        if session_browser.is_connected():
-                            await session_browser.close()
-                    except Exception:
-                        pass
-                    try:
-                        await session_playwright.stop()
-                    except Exception:
-                        pass
-                asyncio.create_task(close_session())
+            _release_browser_session(aid)
 
         page.on("close", release_browser_session)
         browser.on("disconnected", release_browser_session)
         keep_browser_open = True
     except Exception as e:
+        error_details = _application_failure_detail(e)
         logger.exception("Could not open or fill application %s", aid)
-        await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Failed","error_details":str(e),"updated_at":datetime.now(timezone.utc)}})
+        await db.applications.update_one(
+            {"application_id": aid},
+            {"$set": {
+                "application_status": "Failed",
+                "error_details": error_details,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
     finally:
         if not keep_browser_open:
             if browser and browser.is_connected():

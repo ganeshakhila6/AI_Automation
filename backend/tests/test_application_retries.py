@@ -7,6 +7,8 @@ from fastapi import BackgroundTasks
 import backend.main as main
 from backend.config import settings
 
+TEST_CANDIDATE_ID = "test-candidate-1"
+
 
 class FakeCursor:
     def __init__(self, documents):
@@ -67,12 +69,13 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.batches = FakeCollection()
         self.resumes = FakeCollection([{
             "resume_id": "resume-1",
-            "candidate_id": "local-user",
+            "candidate_id": TEST_CANDIDATE_ID,
         }])
         main.db = SimpleNamespace(
             applications=self.applications,
             batches=self.batches,
             resumes=self.resumes,
+            is_candidate_assigned=AsyncMock(return_value=True),
             write_audit_log=AsyncMock(),
         )
 
@@ -87,7 +90,7 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, urls, background=None):
         return await main.start(
             main.BatchIn(
-                candidate_id="local-user",
+                candidate_id=TEST_CANDIDATE_ID,
                 resume_id="resume-1",
                 urls=urls,
             ),
@@ -133,7 +136,7 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.applications.documents.append({
             "application_id": "old-application",
             "batch_id": "old-batch",
-            "candidate_id": "local-user",
+            "candidate_id": TEST_CANDIDATE_ID,
             "resume_id": "resume-1",
             "job_url": "https://jobs.example.com/role",
             "application_status": "Ready for review",
@@ -150,7 +153,7 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.applications.documents.append({
             "application_id": "submitted-application",
             "batch_id": "old-batch",
-            "candidate_id": "local-user",
+            "candidate_id": TEST_CANDIDATE_ID,
             "resume_id": "resume-1",
             "job_url": "https://jobs.example.com/role",
             "application_status": "Submitted",
@@ -168,13 +171,13 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.applications.documents.append({
             "application_id": "application-1",
             "batch_id": "batch-1",
-            "candidate_id": "local-user",
+            "candidate_id": TEST_CANDIDATE_ID,
             "job_url": "https://jobs.example.com/role",
             "application_status": "Pending",
         })
         self.batches.documents.append({
             "batch_id": "batch-1",
-            "candidate_id": "local-user",
+            "candidate_id": TEST_CANDIDATE_ID,
             "application_ids": ["application-1"],
         })
 

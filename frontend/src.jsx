@@ -6,9 +6,14 @@ const API_BASE = '/api';
 const MIN_PASSWORD_LENGTH = 6;
 
 /* ── Helpers ────────────────────────────────────────────── */
-function splitName(v) {
-  const p = v.trim().split(/\s+/).filter(Boolean);
-  return { first_name: p[0] || null, last_name: p.length > 1 ? p.slice(1).join(' ') : null };
+function nameParts(profile = {}) {
+  if (!['labeled', 'reviewed'].includes(profile.name_parts_source)) {
+    return { first_name: null, last_name: null };
+  }
+  return {
+    first_name: profile.first_name || null,
+    last_name: profile.last_name || null,
+  };
 }
 function getInitials(n) {
   const p = (n || '').trim().split(/\s+/);
@@ -279,9 +284,14 @@ function App() {
       const d = await api(`/employee/candidates/${id}`);
       const cp = d.candidate?.structured_profile||{};
       const dn = cp.full_name||d.candidate?.email||'';
-      const p = splitName(dn);
+      const p = nameParts(cp);
       setWorkspaceName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
-      setProfile(cp);
+      const safeProfile = {...cp};
+      if (!['labeled', 'reviewed'].includes(cp.name_parts_source)) {
+        delete safeProfile.first_name;
+        delete safeProfile.last_name;
+      }
+      setProfile(safeProfile);
       setResume(d.resume?.resume_id||''); setResumeDetails(d.resume||null);
       setSupportingDocument(d.supporting_document?.document_id||'');
       setSupportingDocumentDetails(d.supporting_document||null);
@@ -318,7 +328,7 @@ function App() {
         email:credentials.email.trim(), password:credentials.password, login_role:authMode,
         ...(path==='/session/register'?{name:candidateName.trim()}:{}),
       })});
-      const dn=s.name; const p=splitName(dn);
+      const dn=s.name; const p=nameParts(s);
       setName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
       setEmail(s.email); setRole(s.role); setIsDemoAccount(Boolean(s.is_demo_account));
       setLoggedIn(true); setMessage('');
@@ -346,7 +356,7 @@ function App() {
       window.history.replaceState({},'',window.location.pathname);
     }
     api('/session/me').then(s=>{
-      const dn=s.name||''; const p=splitName(dn);
+      const dn=s.name||''; const p=nameParts(s);
       setLoggedIn(true); setRole(s.role); setIsDemoAccount(Boolean(s.is_demo_account));
       setEmail(s.email||''); setName(dn); setFirstName(p.first_name||''); setLastName(p.last_name||'');
       if (s.role==='employee') { loadCandidateSummary(); loadAssignedCandidates(); }
@@ -377,9 +387,21 @@ function App() {
       const pp={...d.parsed_profile};
       const cn=[firstName.trim(),lastName.trim()].filter(Boolean).join(' ').trim()||
         (role==='employee'?workspaceName:name).trim()||pp.full_name||'';
-      if (cn) Object.assign(pp,{full_name:cn,...splitName(cn)});
-      setProfile(cur=>{ const sd=cur?.supporting_document; return {...pp,...(sd?.parsed_profile||{}),...(sd?{supporting_document:sd}:{})}; });
-      const p2=splitName(cn);
+      if (cn) pp.full_name=cn;
+      if (firstName.trim()||lastName.trim()) {
+        if (firstName.trim()) pp.first_name=firstName.trim();
+        if (lastName.trim()) pp.last_name=lastName.trim();
+        pp.name_parts_source=profile?.name_parts_source==='labeled'?'labeled':'reviewed';
+      }
+      setProfile(cur=>{
+        const sd=cur?.supporting_document;
+        const supportingProfile=sd?.parsed_profile||{};
+        const reviewedParts=pp.name_parts_source==='reviewed'
+          ? {first_name:pp.first_name,last_name:pp.last_name,name_parts_source:'reviewed'}
+          : {};
+        return {...pp,...supportingProfile,...reviewedParts,...(sd?{supporting_document:sd}:{})};
+      });
+      const p2=nameParts(pp);
       if (cn) {
         if (role==='employee') setWorkspaceName(cn);
         setFirstName(p2.first_name||''); setLastName(p2.last_name||'');
@@ -432,7 +454,7 @@ function App() {
       await api(`/resume/${resume}/profile`,{method:'PUT',body:JSON.stringify({profile})});
       const d=await api('/applications/start',{method:'POST',body:JSON.stringify({candidate_id:selectedCandidateId,resume_id:resume,supporting_document_id:supportingDocument,urls:jobUrls})});
       setBatch(d.batch_id); await refreshBatch(d.batch_id); await loadCandidateSummary();
-      toast('Playwright opened each job page. Review and submit manually.');
+      toast('Playwright attempts queued. Check each application status; nothing is submitted automatically.');
     } catch(e) { toast(e.message); }
     finally { setStarting(false); }
   }
@@ -934,9 +956,9 @@ function App() {
                     <hr className="divider" />
                     <div className="fg2" style={{maxWidth:460}}>
                       <label>First name<input autoComplete="given-name" placeholder="First" value={firstName}
-                        onChange={e=>{ const v=e.target.value; setFirstName(v); const fn=[v,lastName].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,first_name:v}:cur); }} /></label>
+                        onChange={e=>{ const v=e.target.value; setFirstName(v); const fn=[v,lastName].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,first_name:v,name_parts_source:'reviewed'}:cur); }} /></label>
                       <label>Last name<input autoComplete="family-name" placeholder="Last" value={lastName}
-                        onChange={e=>{ const v=e.target.value; setLastName(v); const fn=[firstName,v].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,last_name:v}:cur); }} /></label>
+                        onChange={e=>{ const v=e.target.value; setLastName(v); const fn=[firstName,v].filter(p=>p.trim()).join(' ').trim(); setWorkspaceName(fn); setProfile(cur=>cur?{...cur,full_name:fn,last_name:v,name_parts_source:'reviewed'}:cur); }} /></label>
                     </div>
                   </>
                 )}
@@ -1044,8 +1066,13 @@ function App() {
                         <span className={`pill ${statusClass(app.application_status)}`}>{app.application_status}</span>
                       </div>
                       <a href={app.job_url} target="_blank" rel="noreferrer">{app.job_url}</a>
-                      {app.error_details&&<p>{app.error_details}</p>}
+                      {(app.error_details||app.application_status==='Failed')&&(
+                        <p>{app.error_details||'Playwright could not prepare this page. Check the job portal and retry when it is available; nothing was submitted.'}</p>
+                      )}
                       {app.filled_field_count>0&&<p>Filled <strong>{app.filled_field_count}</strong> fields: {app.filled_field_labels.join(', ')}.</p>}
+                      {app.missing_information?.length>0&&(
+                        <p>Not auto-filled; review manually: {app.missing_information.map(field=>field.label||field.name||field.type||'Unnamed field').join(', ')}.</p>
+                      )}
                       <div className="app-card-actions">
                         {['Matching application fields with AI','Ready for review','Opened for manual entry','Awaiting final approval','Requires manual intervention'].includes(app.application_status)&&(
                           <button className="btn-ghost btn-sm" onClick={()=>appAction(app.application_id,'confirm-submission')}><I.Check />I submitted this</button>

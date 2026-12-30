@@ -33,6 +33,16 @@ SECTION_HEADINGS = {
 SECTION_HEADING_NAMES = sorted(SECTION_HEADINGS, key=len, reverse=True)
 
 
+def is_valid_phone_number(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    if not re.fullmatch(r"\+?[\d\s().-]+", value):
+        return False
+    digits = re.sub(r"\D", "", value)
+    return 7 <= len(digits) <= 15
+
+
 def extract(path: Path) -> str:
     if path.suffix.lower()==".pdf": return "\n".join(p.extract_text() or "" for p in PdfReader(path).pages)
     if path.suffix.lower()==".docx":
@@ -73,13 +83,6 @@ def _sections(text: str) -> dict[str, list[str]]:
         elif current_section and line:
             sections.setdefault(current_section, []).append(line)
     return sections
-
-
-def _split_name(full_name: str | None) -> tuple[str | None, str | None]:
-    parts = (full_name or "").strip().split()
-    if not parts:
-        return None, None
-    return parts[0], " ".join(parts[1:]) or None
 
 
 INDIAN_STATES = (
@@ -133,9 +136,29 @@ def profile(text: str) -> dict:
     phone = re.search(r"(?:\+?\d[\d ()-]{7,}\d)", text)
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
     name_match = re.match(r"^(?:candidate\s+name|full\s+name|name)\s*[:|-]\s*(.+)$", first_line, re.IGNORECASE)
-    full_name = (name_match.group(1) if name_match else first_line).strip()
-    full_name = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "", full_name).strip(" |,")
-    first_name, last_name = _split_name(full_name)
+    first_name_match = re.search(
+        r"(?im)^\s*(?:first|given|forename)\s+name\s*[:=|-]\s*(.+?)\s*$",
+        text,
+    )
+    last_name_match = re.search(
+        r"(?im)^\s*(?:(?:last|family)\s+name|surname)\s*[:=|-]\s*(.+?)\s*$",
+        text,
+    )
+    first_name = first_name_match.group(1).strip() if first_name_match else None
+    last_name = last_name_match.group(1).strip() if last_name_match else None
+    labeled_name_line = re.match(
+        r"^(?:(?:first|given|forename|last|family)\s+name|surname)\s*[:=|-]",
+        first_line,
+        re.IGNORECASE,
+    )
+    full_name = name_match.group(1).strip() if name_match else first_line
+    if labeled_name_line:
+        full_name = None
+    if first_name and last_name:
+        full_name = f"{first_name} {last_name}"
+    if full_name:
+        full_name = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "", full_name).strip(" |,")
+    name_parts_source = "labeled" if first_name_match or last_name_match else None
     sections = _sections(text)
     location = None
     location_match = re.search(
@@ -159,6 +182,7 @@ def profile(text: str) -> dict:
         "full_name": full_name or None,
         "first_name": first_name,
         "last_name": last_name,
+        "name_parts_source": name_parts_source,
         "email": email.group(0) if email else None,
         "phone": phone.group(0) if phone else None,
         "location": location,
@@ -181,13 +205,21 @@ def merge_profile(text: str, saved_profile: dict) -> dict:
     merged = profile(text)
     saved = saved_profile or {}
     saved_name = saved.get("full_name")
+    saved_name_parts_source = saved.get("name_parts_source")
     if isinstance(saved_name, str) and saved_name.strip():
         merged["full_name"] = saved_name.strip()
-        derived_first, derived_last = _split_name(saved_name)
-        merged["first_name"] = saved.get("first_name") or derived_first
-        merged["last_name"] = saved.get("last_name") or derived_last
 
     for key, value in saved.items():
+        if (
+            key == "name_parts_source"
+            and value not in ("labeled", "reviewed")
+        ):
+            continue
+        if (
+            key in {"first_name", "last_name"}
+            and saved_name_parts_source not in ("labeled", "reviewed")
+        ):
+            continue
         if isinstance(value, list):
             combined = list(value)
             for item in merged.get(key, []):
@@ -246,17 +278,18 @@ def supporting_profile(text: str) -> dict:
             parsed["portal_password"] = password_value
 
     qa_password_match = re.search(
-        r"(?is)"
-        r"(?:q\d+[\.\)]\s*)?"
-        r"(?:what\s+is\s+(?:the\s+)?)?"
-        r"(?:portal|job\s*(?:portal|application)?|account|login|candidate)?"
-        r"\s*(?:password|passwd)\s*\?"
-        r"\s*(?:a\.\s*)?([^\n\r]+)",
+        r"(?im)"
+        r"^\s*(?:q\d+[\.\)]\s*)?"
+        r"(?:(?:what\s+is|please\s+provide|enter)\s+)?"
+        r"(?:(?:your|the)\s+)?"
+        r"(?:(?:portal|job\s*(?:portal|application)?|account|login|candidate|google|gmail)\s+)?"
+        r"(?:password|passwd|passcode)\b[^\r\n]*"
+        r"(?:\r?\n\s*a[.:\s]+|\s+a[.:\s]+)([^\r\n]+)",
         text,
     )
     if qa_password_match and "portal_password" not in parsed:
         password_value = qa_password_match.group(1).strip()
-        if password_value and not re.search(
+        if password_value and len(password_value) <= 1024 and not re.search(
             r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
             password_value,
             re.I,
@@ -267,6 +300,8 @@ def supporting_profile(text: str) -> dict:
         text,
     )
     for match in qa_matches:
+        if re.search(r"\b(?:password|passwd|passcode)\b", match.group(1), re.I):
+            continue
         key = _profile_key(match.group(1))
         value = match.group(2).strip()
         if key and value:
@@ -302,6 +337,12 @@ def supporting_profile(text: str) -> dict:
         "city": "location",
         "address": "location",
         "what_is_your_full_name": "full_name",
+        "what_is_your_first_name": "first_name",
+        "what_is_your_given_name": "first_name",
+        "what_is_your_forename": "first_name",
+        "what_is_your_last_name": "last_name",
+        "what_is_your_family_name": "last_name",
+        "what_is_your_surname": "last_name",
         "what_is_your_email_address": "email",
         "what_is_your_phone_number": "phone",
         "what_is_your_current_total_ctc": "current_ctc",
@@ -322,7 +363,7 @@ def supporting_profile(text: str) -> dict:
         "what_is_your_race_ethnicity": "race_ethnicity",
         "how_did_you_hear_about_this_job": "how_did_you_hear",
         "have_you_previously_worked_for_this_company_or_its_group": "previous_employee",
-        "what_is_your_nationality": "country",
+        "what_is_your_nationality": "nationality",
         "what_is_your_date_of_birth_dd_mm_yyyy": "date_of_birth",
         "date_of_birth": "date_of_birth",
         "dob": "date_of_birth",
@@ -334,8 +375,16 @@ def supporting_profile(text: str) -> dict:
     normalized = {}
     for key, value in parsed.items():
         normalized_key = aliases.get(key, key)
+        if (
+            normalized_key == key
+            and re.search(r"(?:linkedin|linked_in)", key)
+            and re.search(r"(?:profile|url|link)", key)
+        ):
+            normalized_key = "linkedin_url"
         normalized[normalized_key] = value
     parsed = normalized
+    if parsed.get("first_name") or parsed.get("last_name"):
+        parsed["name_parts_source"] = "labeled"
     def q(pattern: str) -> str | None:
         for key, value in parsed.items():
             if re.search(pattern, key, re.I):
@@ -348,9 +397,6 @@ def supporting_profile(text: str) -> dict:
     notice_period = q(r"(?:notice.*period)")
     if full_name:
         parsed["full_name"] = full_name
-        name_parts = full_name.split()
-        parsed["first_name"] = name_parts[0]
-        parsed["last_name"] = " ".join(name_parts[1:]) if len(name_parts) > 1 else None
     if current_ctc:
         match = re.search(r"[\d,.]+", current_ctc)
         if match:
@@ -392,14 +438,61 @@ def supporting_profile(text: str) -> dict:
         "race_ethnicity": parsed.get("what_is_your_race_ethnicity") or parsed.get("race_ethnicity"),
         "how_did_you_hear": parsed.get("how_did_you_hear_about_this_job") or parsed.get("how_did_you_hear"),
         "previous_employee": parsed.get("have_you_previously_worked_for_this_company_or_its_group") or parsed.get("previous_employee"),
-        "country": parsed.get("what_is_your_nationality") or parsed.get("country"),
+        "nationality": (
+            parsed.get("what_is_your_nationality")
+            or parsed.get("nationality")
+        ),
     }
     parsed.update({
         key: value
         for key, value in alias_answers.items()
         if value not in (None, "")
     })
+    if not is_valid_phone_number(parsed.get("phone")):
+        parsed.pop("phone", None)
     return parsed
+
+
+def merge_supporting_profile(text: str, saved_profile: dict) -> dict:
+    merged = supporting_profile(text)
+    merged.update({
+        key: value
+        for key, value in saved_profile.items()
+        if value not in (None, "")
+    })
+    if not is_valid_phone_number(merged.get("phone")):
+        merged.pop("phone", None)
+    return merged
+
+
+def redact_profile_secrets(
+    profile_data: dict,
+    secret_values: list[str],
+) -> dict:
+    secrets = [
+        secret for secret in secret_values
+        if isinstance(secret, str) and secret
+    ]
+
+    def redact(value):
+        if isinstance(value, str):
+            return None if any(secret in value for secret in secrets) else value
+        if isinstance(value, dict):
+            return {
+                key: redacted
+                for key, item in value.items()
+                if (redacted := redact(item)) is not None
+            }
+        if isinstance(value, list):
+            return [
+                redacted
+                for item in value
+                if (redacted := redact(item)) is not None
+            ]
+        return value
+
+    redacted_profile = redact(profile_data)
+    return redacted_profile if isinstance(redacted_profile, dict) else {}
 
 
 def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
@@ -443,3 +536,23 @@ def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
         ):
             return value
     return None
+
+
+def redact_portal_password(text: str, password: str | None = None) -> str:
+    """Remove credential values before candidate text is sent to external services."""
+    if password:
+        text = text.replace(password, "[REDACTED]")
+    text = re.sub(
+        r"(?im)^(\s*(?:q\d+[\.\)]\s*)?"
+        r"(?:portal|job\s*(?:portal|application)?|account|login|candidate|google|gmail)?"
+        r"\s*(?:password|passwd|passcode)\s*(?:[:=|\-]|\bis\b)\s*)[^\r\n]+$",
+        r"\1[REDACTED]",
+        text,
+    )
+    text = re.sub(
+        r"(?im)(^\s*Q\d+[\.\)]\s*[^\r\n]*(?:password|passwd|passcode)[^\r\n]*"
+        r"\r?\n\s*A[.:\s]+)[^\r\n]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    return text

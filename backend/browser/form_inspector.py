@@ -2,10 +2,12 @@ import asyncio
 import logging
 import re
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from fastapi import HTTPException
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Frame
+from playwright.async_api import Locator
 from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -34,28 +36,40 @@ PRIORITY_PAGE_ACTION_PATTERN = re.compile(
     r"|sign[- ]?in with email",
     re.IGNORECASE,
 )
+APPLICATION_FIELD_EVIDENCE = re.compile(
+    r"\b(?:first name|last name|full name|phone|resume|cv|country|current company|"
+    r"experience|employment|work authorization|application|address|date of birth)\b",
+    re.IGNORECASE,
+)
 OPEN_APPLICATION_ACTION_SCRIPT = r"""() => {
-    const matches = el => {
-      const action = /(?:\bapply\b|\beasy apply\b|\b(?:start|continue|begin|open|enter|go to) (?:to |your |the )?(?:application|application form)\b|\b(?:job )?application(?: form)?\b|\bs(?:ubmit|end) (?:your )?application(?:\s+now)?\b)/i;
-      return [
+    const applyPattern = /(?:\bapply\b|\beasy apply\b|\bapply now\b|\bapply for this job\b|\bapply for this role\b|\bapply for this position\b|\bapply to this job\b|\bi(?:'m| am) interested\b|\b(?:start|continue|begin|open|enter|go to) (?:to |your |the )?(?:application|application form)\b|\b(?:job )?application(?: form)?\b|\bs(?:ubmit|end) (?:your )?application(?:\s+now)?\b)/i;
+    const isVisible = el => {
+      const style = window.getComputedStyle(el);
+      return style.visibility !== 'hidden'
+        && style.visibility !== 'collapse'
+        && el.getClientRects().length > 0;
+    };
+    const matches = el => isVisible(el) && [
         el.getAttribute('aria-label'),
         el.innerText,
-        el.textContent
-      ].filter(Boolean).some(value => action.test(value.replace(/\s+/g, ' ').trim()));
-    };
-    for (const link of document.querySelectorAll('a[href]')) {
+        el.textContent,
+        el.getAttribute('title'),
+        el.getAttribute('value'),
+    ].filter(Boolean).some(value => applyPattern.test(value.replace(/\s+/g, ' ').trim()));
+
+    const links = [...document.querySelectorAll('a[href]')];
+    for (const [index, link] of links.entries()) {
       if (
         !link.matches('[role="button"]')
         && !/^(?:javascript|mailto|tel):/i.test(link.getAttribute('href') || '')
         && matches(link)
-      ) return {kind: 'link', href: link.href};
+      ) return {kind: 'link', href: link.href, index};
     }
     const buttons = [...document.querySelectorAll(
-      'button:not(:disabled), [role="button"]:not([aria-disabled="true"])'
+      'button:not(:disabled), [role="button"]:not([aria-disabled="true"]), input[type="button"], input[type="submit"]'
     )];
     const index = buttons.findIndex(el =>
-      matches(el)
-      && !(el.closest('form') && el.type === 'submit')
+      matches(el) && !(el.form && el.type === 'submit')
     );
     return index < 0 ? null : {kind: 'button', index};
   }"""
@@ -69,6 +83,21 @@ NAVIGATION_RACE_MESSAGES = (
 def _is_navigation_race(error: PlaywrightError) -> bool:
     message = str(error).casefold()
     return any(fragment in message for fragment in NAVIGATION_RACE_MESSAGES)
+
+
+async def _find_open_application_action(page: Page) -> tuple[Frame, dict] | None:
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            action = await frame.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
+        except PlaywrightError as error:
+            if frame.is_detached() or _is_navigation_race(error):
+                continue
+            raise
+        if action:
+            return frame, action
+    return None
 
 
 def _is_page_closed_error(error: PlaywrightError) -> bool:
@@ -103,6 +132,13 @@ async def inspect(page: Page) -> list[dict]:
         "name:e.name||'', placeholder:e.placeholder||'', "
         "pattern:e.getAttribute('pattern')||'', maxlength:e.maxLength>0?e.maxLength:null, "
         "autocomplete:e.getAttribute('autocomplete')||'', "
+        "is_search_field:(() => {const description=[e.type,e.name,e.id,e.placeholder,"
+        "e.getAttribute('aria-label'),e.labels?.[0]?.innerText||''].join(' ');"
+        "if(e.type==='search'||/\\b(?:search jobs?|job search|keyword or job number|"
+        "job title or keyword)\\b/i.test(description)) return true;"
+        "const area=e.closest('form,[role=search],[aria-label*=\"search\" i]');"
+        "return !!area&&/\\b(?:keyword|job number|search jobs?|job search)\\b/i.test("
+        "area.innerText||area.textContent||'');})(), "
         "context:(() => {const ids=(e.getAttribute('aria-describedby')||'').split(/\\s+/);"
         "const described=ids.map(id=>document.getElementById(id)?.innerText||'').filter(Boolean);"
         "const legend=e.closest('fieldset')?.querySelector('legend')?.innerText||'';"
@@ -136,6 +172,7 @@ async def inspect(page: Page) -> list[dict]:
             field["frame_index"] = frame_index
             field["locator_index"] = field["index"]
             field["index"] = len(inspected)
+            field["page_url"] = page.url
         inspected.extend(frame_fields)
     return inspected
 
@@ -205,12 +242,16 @@ async def has_authentication_gate(page: Page) -> bool:
             ].join(' '))
           );
           const authPath = /login|log-in|signin|sign-in|authenticate/i.test(location.pathname);
+          const hasChallengePrompt = authPath &&
+            /passkey|security key|two[- ]step verification|two[- ]factor|verify it.s you|confirm it.s you|check your (?:phone|device)|choose a verification method/i.test(
+              document.body?.innerText || ''
+            );
           const authAction = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
             .filter(visible)
             .some(el => /\\b(sign in|log in|continue with (?:email|username)|verify|send code)\\b/i.test(
               el.innerText || el.value || el.getAttribute('aria-label') || ''
             ));
-          return hasPassword || hasOtp || (hasEmail && (authPath || authAction));
+          return hasPassword || hasOtp || hasChallengePrompt || (hasEmail && (authPath || authAction));
         }"""
     deadline = time.monotonic() + 10
     while not page.is_closed():
@@ -225,6 +266,8 @@ async def has_authentication_gate(page: Page) -> bool:
                     if frame.is_detached() or _is_navigation_race(error):
                         continue
                     raise
+            if await has_authentication_choice(page):
+                return True
             return False
         except PlaywrightError as error:
             if page.is_closed() and _is_page_closed_error(error):
@@ -233,7 +276,92 @@ async def has_authentication_gate(page: Page) -> bool:
                 raise
             if not await _wait_for_poll_interval(page, 250):
                 return False
+    return await has_authentication_choice(page)
+
+
+async def has_authentication_choice(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    script = """() => {
+      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const path = location.pathname;
+      const authPath = /login|log-in|signin|sign-in|authenticate|userhome/i.test(path);
+      const headingText = [
+        document.title,
+        ...[...document.querySelectorAll('h1,h2,[role="heading"]')]
+          .filter(visible)
+          .map(el => el.innerText || el.textContent || '')
+      ].join(' ');
+      const authHeading = /sign in|log in|create account|sign up|register|welcome back/i.test(headingText);
+      const inputs = [...document.querySelectorAll('input')].filter(visible);
+      const hasAuthFields = inputs.some(el =>
+        el.type === 'email' ||
+        el.type === 'password' ||
+        el.autocomplete === 'username' ||
+        el.autocomplete === 'one-time-code' ||
+        /email|e-mail|username|password|otp|verification code|passcode/i.test([
+          el.name, el.id, el.placeholder, el.getAttribute('aria-label')
+        ].join(' '))
+      );
+      const controls = [...document.querySelectorAll(
+        'a, button, [role="button"], input[type="button"], input[type="submit"]'
+      )].filter(visible);
+      const choicePattern = /\\b(?:sign in|log in|sign up|signup|create account|register|try another way|use another (?:way|method)|different method)\\b/i;
+      const hasAccountChoice = controls.some(el =>
+        choicePattern.test([
+          el.innerText || '',
+          el.value || '',
+          el.getAttribute('aria-label') || '',
+          el.getAttribute('title') || ''
+        ].join(' ').replace(/\\s+/g, ' ').trim())
+      );
+      return hasAccountChoice && !hasAuthFields && (authPath || authHeading);
+    }"""
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            if await frame.evaluate(script):
+                return True
+        except PlaywrightError as error:
+            if page.is_closed() and _is_page_closed_error(error):
+                return False
+            if frame.is_detached() or _is_navigation_race(error):
+                continue
+            raise
     return False
+
+
+async def click_sign_in_choice(page: Page) -> bool:
+    if page.is_closed() or not await has_authentication_choice(page):
+        return False
+    pattern = re.compile(
+        r"\b(?:sign in|log in|already have an account|existing account)\b",
+        re.I,
+    )
+    for role in ("button", "link"):
+        locator = page.get_by_role(role, name=pattern)
+        for index in range(await locator.count()):
+            choice = locator.nth(index)
+            try:
+                if not await choice.is_visible() or not await choice.is_enabled():
+                    continue
+                await choice.click(timeout=5000)
+                await page.wait_for_timeout(1000)
+                return True
+            except PlaywrightError:
+                continue
+    return False
+
+
+async def click_alternative_auth_action(page: Page) -> bool:
+    pattern = re.compile(
+        r"\b(?:try another way|use another (?:way|method)|"
+        r"use a different (?:way|method)|choose another (?:way|method)|"
+        r"other sign[- ]?in options)\b",
+        re.I,
+    )
+    return await _click_authentication_action(page, pattern)
 
 
 async def one_time_code_inputs(page: Page) -> list[dict]:
@@ -337,13 +465,33 @@ async def has_cookie_consent_banner(page: Page) -> bool:
     script = """() => {
       const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
       const acceptRejectAll = /^(?:accept|reject|allow)\\s+all(?:\\s+cookies)?$/i;
+      const hasConsentContext = el => {
+        let node = el;
+        let depth = 0;
+        while (node && depth < 7) {
+          const classes = typeof node.className === 'string' ? node.className : '';
+          const marker = `${node.id || ''} ${classes} ${node.getAttribute('aria-label') || ''}`;
+          const text = (node.innerText || '').slice(0, 2000);
+          if (/cookie|consent|gdpr|privacy/i.test(marker)
+            || /\\b(?:cookies?|tracking technologies)\\b/i.test(text)) return true;
+          node = node.parentElement;
+          depth += 1;
+        }
+        return false;
+      };
       return [...document.querySelectorAll(
         'button, [role="button"], a, input[type="button"], input[type="submit"]'
-      )].filter(visible).some(el => [
-        el.getAttribute('aria-label'),
-        el.innerText,
-        el.value
-      ].filter(Boolean).some(value => acceptRejectAll.test(value.replace(/\\s+/g, ' ').trim())));
+      )].filter(visible).some(el => {
+        const labels = [
+          el.getAttribute('aria-label'),
+          el.innerText,
+          el.value
+        ].filter(Boolean).map(value => value.replace(/\\s+/g, ' ').trim());
+        return labels.some(value => acceptRejectAll.test(value))
+          || (hasConsentContext(el) && labels.some(value =>
+            /^(?:accept|reject|decline|manage settings|cookie settings|customi[sz]e)$/i.test(value)
+          ));
+      });
     }"""
     for frame in page.frames:
         try:
@@ -378,10 +526,15 @@ async def accept_cookie_consent(page: Page) -> bool:
       ).replace(/\\s+/g, ' ').trim();
       const consentContainer = el => {
         let node = el;
-        while (node) {
-          const marker = `${node.id || ''} ${node.className || ''}`;
-          if (/cookie|consent|gdpr|privacy/i.test(marker)) return true;
+        let depth = 0;
+        while (node && depth < 7) {
+          const classes = typeof node.className === 'string' ? node.className : '';
+          const marker = `${node.id || ''} ${classes} ${node.getAttribute('aria-label') || ''}`;
+          const context = (node.innerText || '').slice(0, 2000);
+          if (/cookie|consent|gdpr|privacy/i.test(marker)
+            || /\\b(?:cookies?|tracking technologies)\\b/i.test(context)) return true;
           node = node.parentElement;
+          depth += 1;
         }
         return false;
       };
@@ -392,6 +545,7 @@ async def accept_cookie_consent(page: Page) -> bool:
         /^allow\\s+all$/i,
         /^i\\s+agree$/i,
         /^agree$/i,
+        /^ok$/i,
       ];
       for (const pattern of priority) {
         const matches = controls.filter(el => {
@@ -470,8 +624,32 @@ async def fill_login_email(page: Page, email: str) -> bool:
     return False
 
 
-async def fill_registration_password_fields(page: Page, password: str) -> bool:
-    if page.is_closed() or not password:
+def _matches_expected_host(page: Page, expected_host: str | None) -> bool:
+    if expected_host is None:
+        return True
+    page_host = (urlparse(page.url).hostname or "").casefold().rstrip(".")
+    return bool(page_host and page_host == expected_host.casefold().rstrip("."))
+
+
+def is_allowed_external_auth_host(hostname: str, allowed_hosts: set[str]) -> bool:
+    normalized_host = hostname.casefold().rstrip(".")
+    return bool(normalized_host) and normalized_host in {
+        allowed_host.casefold().rstrip(".")
+        for allowed_host in allowed_hosts
+    }
+
+
+async def fill_registration_password_fields(
+    page: Page,
+    password: str,
+    *,
+    expected_host: str | None = None,
+) -> bool:
+    if (
+        page.is_closed()
+        or not password
+        or not _matches_expected_host(page, expected_host)
+    ):
         return False
     filled = False
     for frame in list(page.frames):
@@ -497,8 +675,15 @@ async def fill_portal_credentials(
     page: Page,
     email: str,
     password: str,
+    *,
+    expected_host: str | None = None,
 ) -> tuple[bool, bool]:
-    if page.is_closed() or not email or not password:
+    if (
+        page.is_closed()
+        or not email
+        or not password
+        or not _matches_expected_host(page, expected_host)
+    ):
         return False, False
     filled_email = await fill_login_email(page, email)
     filled_password = False
@@ -587,16 +772,110 @@ async def fill_generic_registration_fields(
     password: str,
     full_name: str = "",
     date_of_birth: str = "",
+    *,
+    expected_host: str | None = None,
+    candidate_profile: dict | None = None,
 ) -> tuple[bool, bool, bool]:
-    if page.is_closed():
+    if page.is_closed() or not _matches_expected_host(page, expected_host):
         return False, False, False
     filled_email = await fill_login_email(page, email)
     filled_name = False
     filled_password = False
+    profile = candidate_profile or {}
+    profile_phone = str(
+        profile.get("phone") or profile.get("phone_number") or ""
+    ).strip()
+    phone_code_match = re.match(r"^\s*\+(\d{1,3})", profile_phone)
+    phone_code = phone_code_match.group(1) if phone_code_match else ""
+    profile_country = str(
+        profile.get("country") or profile.get("location") or ""
+    ).strip()
+    if not profile_country and phone_code == "91":
+        profile_country = "India"
+    if re.search(r"\bindian\b|\bindia\b", profile_country, re.I):
+        profile_country = "India"
+
+    profile_first_name = str(profile.get("first_name") or "").strip()
+    profile_last_name = str(profile.get("last_name") or "").strip()
+    if not profile_first_name and full_name:
+        name_parts = full_name.split()
+        profile_first_name = name_parts[0]
+        if not profile_last_name and len(name_parts) > 1:
+            profile_last_name = " ".join(name_parts[1:])
 
     for frame in list(page.frames):
         if frame.is_detached():
             continue
+        selects = frame.locator("select:visible")
+        for index in range(await selects.count()):
+            locator = selects.nth(index)
+            try:
+                attributes = " ".join(
+                    filter(
+                        None,
+                        [
+                            await locator.get_attribute("name"),
+                            await locator.get_attribute("id"),
+                            await locator.get_attribute("aria-label"),
+                            await locator.evaluate(
+                                "element => [...(element.labels || [])].map(label => label.innerText).join(' ')"
+                            ),
+                        ],
+                    )
+                )
+                current_value = (await locator.input_value()).strip()
+                is_phone_code = bool(re.search(
+                    r"(?:country.{0,20}(?:code|dial)|(?:code|dial).{0,20}(?:country|phone))",
+                    attributes,
+                    re.I,
+                ))
+                is_country = bool(re.search(
+                    r"\b(?:country|residence|location)\b",
+                    attributes,
+                    re.I,
+                )) and not is_phone_code
+                options = await locator.locator("option").evaluate_all(
+                    "items => items.map(option => ({label: option.label, value: option.value}))"
+                )
+                option = None
+                if is_phone_code:
+                    target_code = phone_code
+                    if not target_code and re.search(r"\bindia\b", profile_country, re.I):
+                        target_code = "91"
+                    if target_code:
+                        option = next(
+                            (
+                                item for item in options
+                                if re.search(
+                                    rf"\+\s*{re.escape(target_code)}\b",
+                                    item["label"],
+                                )
+                            ),
+                            None,
+                        )
+                elif is_country and profile_country:
+                    country_key = re.sub(
+                        r"[^a-z]+", " ", profile_country.casefold()
+                    ).strip()
+                    option = next(
+                        (
+                            item for item in options
+                            if re.sub(
+                                r"[^a-z]+", " ", item["label"].casefold()
+                            ).strip().startswith(country_key)
+                            or country_key.startswith(
+                                re.sub(
+                                    r"[^a-z]+", " ", item["label"].casefold()
+                                ).strip()
+                            )
+                        ),
+                        None,
+                    )
+                if option and current_value != option["value"]:
+                    await locator.select_option(value=option["value"])
+            except PlaywrightError:
+                continue
+
         script = """(fullName) => {
           const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
           const inputs = [...document.querySelectorAll(
@@ -627,7 +906,7 @@ async def fill_generic_registration_fields(
             try:
                 if (await locator.input_value()).strip():
                     continue
-                attrs = item["attrs"]
+                attrs = re.sub(r"[_-]+", " ", item["attrs"])
                 input_type = item["type"]
                 if input_type == "password":
                     await locator.fill(password)
@@ -636,13 +915,39 @@ async def fill_generic_registration_fields(
                     actual = (await locator.input_value()).strip()
                     if actual == password:
                         filled_password = True
-                elif (
-                    input_type in {"text", "email"}
-                    and re.search(r"(?:full|first|given|name)", attrs, re.I)
-                    and full_name
-                ):
-                    await locator.fill(full_name)
-                    if (await locator.input_value()).strip() == full_name:
+                elif input_type in {"text", "email", "tel"}:
+                    value = ""
+                    if re.search(r"\b(?:e-?mail|email address)\b", attrs, re.I):
+                        value = email
+                    elif re.search(
+                        r"\b(?:first|given|forename)\s*name\b", attrs, re.I
+                    ):
+                        value = profile_first_name
+                    elif re.search(
+                        r"\b(?:last|family)\s*name\b|\bsurname\b", attrs, re.I
+                    ):
+                        value = profile_last_name
+                    elif re.search(r"\bfull\s*name\b|\bname\b", attrs, re.I):
+                        value = full_name
+                    elif re.search(
+                        r"\b(?:phone|mobile|telephone|cell)\b", attrs, re.I
+                    ) and profile_phone:
+                        value = re.sub(r"\D", "", profile_phone)
+                        if phone_code and value.startswith(phone_code):
+                            value = value[len(phone_code):]
+                    if value:
+                        await locator.fill(value)
+                        await locator.dispatch_event("input")
+                        await locator.dispatch_event("change")
+                    if (
+                        value
+                        and re.search(
+                            r"\b(?:first|given|forename|last|family)\s*name\b|\bsurname\b|\bfull\s*name\b|\bname\b",
+                            attrs,
+                            re.I,
+                        )
+                        and (await locator.input_value()).strip() == value
+                    ):
                         filled_name = True
             except PlaywrightError:
                 continue
@@ -705,6 +1010,7 @@ async def has_login_failure(page: Page) -> bool:
         return False
     return bool(re.search(
         r"\b(?:"
+        r"wrong (?:email|password|credentials|username)|"
         r"invalid (?:email|password|credentials|username|login)|"
         r"incorrect (?:email|password|credentials|username)|"
         r"email or password is (?:not right|incorrect|wrong)|"
@@ -723,34 +1029,386 @@ async def has_login_failure(page: Page) -> bool:
     ))
 
 
-async def click_account_creation_action(page: Page) -> bool:
+async def has_account_creation_form(page: Page) -> bool:
     if page.is_closed():
         return False
-    pattern = re.compile(
-        r"\b(?:create (?:an? )?account|sign up|signup|register|join (?:now|free)|"
-        r"new (?:user|account)|i don.t have an account)\b",
-        re.I,
-    )
-    for role in ("button", "link"):
-        locator = page.get_by_role(role, name=pattern)
-        if await locator.count():
-            try:
-                await locator.first.click(timeout=5000)
-                await page.wait_for_timeout(1000)
+    script = """() => {
+      const visible = el => {
+        const style = window.getComputedStyle(el);
+        return style.visibility !== 'hidden'
+          && style.visibility !== 'collapse'
+          && el.getClientRects().length > 0;
+      };
+      const text = el => [
+        el.innerText || '',
+        el.value || '',
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('title') || ''
+      ].join(' ').replace(/\\s+/g, ' ').trim();
+      const headings = [
+        document.title,
+        ...[...document.querySelectorAll('h1,h2,h3,[role="heading"]')]
+          .filter(visible)
+          .map(el => el.innerText || el.textContent || '')
+      ].join(' ');
+      const registrationHeading =
+        /create (?:an? )?(?:account|profile)|sign up|registration|register|new user/i.test(headings);
+      const registrationRoute =
+        /register|registration|signup|sign[-_]?up|new[-_]?user|create[-_]?account/i.test(
+          location.pathname + location.search
+        );
+      if (
+        /sign in|log in|login|returning user/i.test(headings)
+        && !registrationHeading && !registrationRoute
+      ) return false;
+      const inputs = [...document.querySelectorAll(
+        'input:not([type="hidden"]), textarea'
+      )].filter(visible);
+      const passwords = inputs.filter(el => el.type === 'password');
+      const emails = inputs.filter(el =>
+        el.type === 'email' || /email|e-mail/i.test([
+          el.name, el.id, el.placeholder, el.getAttribute('aria-label')
+        ].join(' '))
+      );
+      const hasNewPassword = passwords.some(el =>
+        el.autocomplete === 'new-password' ||
+        /confirm|verify|repeat|new[_-]?password/i.test([
+          el.name, el.id, el.placeholder, el.getAttribute('aria-label')
+        ].join(' '))
+      );
+      const hasCreateSubmit = [...document.querySelectorAll(
+        'button, [role="button"], input[type="submit"]'
+      )].filter(visible).some(el =>
+        /create (?:an? )?account|sign up|signup|register/i.test(text(el))
+      );
+      return passwords.length >= 2 || hasNewPassword ||
+        ((registrationHeading || registrationRoute || hasCreateSubmit) &&
+          (emails.length > 0 || passwords.length > 0));
+    }"""
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        try:
+            if await frame.evaluate(script):
                 return True
-            except PlaywrightError:
+        except PlaywrightError as error:
+            if page.is_closed() and _is_page_closed_error(error):
+                return False
+            if frame.is_detached() or _is_navigation_race(error):
                 continue
+            raise
     return False
 
 
-async def submit_registration_form(page: Page) -> bool:
+async def _authentication_page_signature(page: Page) -> tuple[str, ...]:
+    state = []
+    for candidate in page.context.pages:
+        if candidate.is_closed():
+            continue
+        state.append(candidate.url)
+        for frame in list(candidate.frames):
+            if frame.is_detached():
+                continue
+            try:
+                state.append(await frame.evaluate("""() => {
+                  const visible = el => {
+                    const style = window.getComputedStyle(el);
+                    return style.visibility !== 'hidden'
+                      && style.visibility !== 'collapse'
+                      && el.getClientRects().length > 0;
+                  };
+                  const label = el => (
+                    el.innerText || el.value || el.getAttribute('aria-label') ||
+                    el.getAttribute('title') || ''
+                  ).replace(/\\s+/g, ' ').trim();
+                  const bodyText = (document.body?.innerText || '')
+                    .replace(/\\s+/g, ' ').trim();
+                  let bodyTextHash = 0;
+                  for (let index = 0; index < bodyText.length; index += 1) {
+                    bodyTextHash = (Math.imul(bodyTextHash, 31) +
+                      bodyText.charCodeAt(index)) | 0;
+                  }
+                  return JSON.stringify({
+                    url: location.href,
+                    title: document.title,
+                    bodyTextHash,
+                    headings: [...document.querySelectorAll(
+                      'h1,h2,h3,[role="heading"]'
+                    )].filter(visible).map(label),
+                    fields: [...document.querySelectorAll(
+                      'input:not([type="hidden"]),select,textarea'
+                    )].filter(visible).map(el => [
+                      el.tagName,
+                      el.type || '',
+                      el.name || '',
+                      el.id || '',
+                      el.autocomplete || '',
+                      el.getAttribute('aria-label') || ''
+                    ]),
+                    actions: [...document.querySelectorAll(
+                      'a,button,[role="button"],[role="link"],[role="menuitem"],' +
+                      '[role="option"],[role="tab"],[role="radio"],[onclick],' +
+                      'input[type="submit"]'
+                    )].filter(visible).map(el => [
+                      el.tagName,
+                      label(el),
+                      el.getAttribute('href') || '',
+                      el.getAttribute('aria-expanded') || ''
+                    ]),
+                    bodyData: {...(document.body?.dataset || {})}
+                  });
+                }"""))
+            except PlaywrightError as error:
+                if frame.is_detached() or _is_navigation_race(error):
+                    continue
+                raise
+    return tuple(state)
+
+
+async def _wait_for_authentication_state_change(
+    page: Page,
+    previous_state: tuple[str, ...],
+    timeout_ms: int,
+) -> bool:
+    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    while not page.is_closed():
+        if await _authentication_page_signature(page) != previous_state:
+            return True
+        remaining_ms = int(
+            (deadline - asyncio.get_running_loop().time()) * 1000
+        )
+        if remaining_ms <= 0:
+            return False
+        await page.wait_for_timeout(min(250, remaining_ms))
+    return False
+
+
+def _safe_url_for_log(url: str) -> str:
+    parsed = urlparse(url)
+    return parsed._replace(query="", fragment="").geturl()
+
+
+async def _click_authentication_action(
+    page: Page,
+    pattern: re.Pattern[str],
+    *,
+    transition_timeout_ms: int = 750,
+    retry_click_on_stall: bool = False,
+    navigate_same_origin_link_on_stall: bool = False,
+) -> bool:
     if page.is_closed():
         return False
     for frame in list(page.frames):
         if frame.is_detached():
             continue
+        for selector in (
+            'a, [role="link"], [role="menuitem"], [role="option"], [role="tab"]',
+            'button, [role="button"], [role="radio"], '
+            'input[type="button"], input[type="submit"]',
+            '[onclick]:not(a):not(button):not([role="link"]):not([role="button"])'
+            ':not([role="menuitem"]):not([role="option"]):not([role="tab"])'
+            ':not([role="radio"])',
+        ):
+            controls = frame.locator(selector)
+            for index in range(await controls.count()):
+                control = controls.nth(index)
+                try:
+                    if not await control.is_visible() or not await control.is_enabled():
+                        continue
+                    label = " ".join(
+                        value or ""
+                        for value in (
+                            await control.get_attribute("aria-label"),
+                            await control.get_attribute("title"),
+                            await control.get_attribute("value"),
+                            await control.inner_text(),
+                        )
+                    )
+                    if not pattern.search(re.sub(r"\s+", " ", label).strip()):
+                        continue
+                    before = await _authentication_page_signature(page)
+                    href = await control.get_attribute("href")
+                    force_click_attempted = False
+                    try:
+                        await control.click(timeout=5000)
+                    except PlaywrightError as error:
+                        force_click_attempted = True
+                        logger.warning(
+                            "Could not normally click authentication action %r on %s: %s; "
+                            "trying a forced click",
+                            label.strip(),
+                            _safe_url_for_log(page.url),
+                            error,
+                        )
+                        try:
+                            await control.click(timeout=5000, force=True)
+                        except PlaywrightError as forced_error:
+                            logger.warning(
+                                "Forced click also failed for authentication action %r on %s: %s",
+                                label.strip(),
+                                _safe_url_for_log(page.url),
+                                forced_error,
+                            )
+                    if await _wait_for_authentication_state_change(
+                        page,
+                        before,
+                        transition_timeout_ms,
+                    ):
+                        return True
+                    logger.warning(
+                        "Authentication action %r was clicked on %s, but the page state "
+                        "did not change",
+                        label.strip(),
+                        _safe_url_for_log(page.url),
+                    )
+                    if retry_click_on_stall and not force_click_attempted:
+                        try:
+                            await control.click(timeout=5000, force=True)
+                        except PlaywrightError as error:
+                            logger.warning(
+                                "Could not retry authentication action %r on %s: %s",
+                                label.strip(),
+                                _safe_url_for_log(page.url),
+                                error,
+                            )
+                        else:
+                            if await _wait_for_authentication_state_change(
+                                page,
+                                before,
+                                750,
+                            ):
+                                return True
+                    if navigate_same_origin_link_on_stall and href:
+                        target_url = urljoin(frame.url, href)
+                        current = urlparse(frame.url)
+                        target = urlparse(target_url)
+                        target_matches_current_page = (
+                            target.scheme in {"http", "https"}
+                            and target.netloc.casefold() == current.netloc.casefold()
+                            and (target.path, target.query)
+                            != (current.path, current.query)
+                        )
+                        if target_matches_current_page:
+                            try:
+                                await frame.goto(
+                                    target_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=5000,
+                                )
+                            except PlaywrightError as error:
+                                logger.warning(
+                                    "Could not navigate to same-origin account-creation "
+                                    "link %s: %s",
+                                    _safe_url_for_log(target_url),
+                                    error,
+                                )
+                            else:
+                                if await _wait_for_authentication_state_change(
+                                    page,
+                                    before,
+                                    750,
+                                ):
+                                    return True
+                except PlaywrightError:
+                    logger.exception(
+                        "Could not inspect or click authentication action on %s",
+                        _safe_url_for_log(page.url),
+                    )
+                    continue
+    logger.info(
+        "No visible authentication action matching %r was found on %s",
+        pattern.pattern,
+        _safe_url_for_log(page.url),
+    )
+    return False
+
+
+async def click_guest_application_action(page: Page) -> bool:
+    pattern = re.compile(
+        r"\b(?:apply as (?:a )?guest|continue as (?:a )?guest|"
+        r"apply without (?:an? )?account|continue without (?:an? )?account|"
+        r"guest application)\b",
+        re.I,
+    )
+    return await _click_authentication_action(page, pattern)
+
+
+async def click_account_creation_action(page: Page) -> bool:
+    pattern = re.compile(
+        r"\b(?:create (?:an? )?(?:account|profile)|sign up|signup|register|"
+        r"join (?:now|free)|new (?:user|account|applicant)|"
+        r"not (?:a )?registered user|first[- ]time user|"
+        r"i don.t have an account)\b",
+        re.I,
+    )
+    if page.is_closed():
+        return False
+    context = page.context
+    existing_pages = set(context.pages)
+    if not await _click_authentication_action(
+        page,
+        pattern,
+        transition_timeout_ms=1500,
+        retry_click_on_stall=True,
+        navigate_same_origin_link_on_stall=True,
+    ):
+        return False
+
+    deadline = asyncio.get_running_loop().time() + 6
+    while not page.is_closed():
+        candidates = [page]
+        candidates.extend(
+            candidate
+            for candidate in reversed(context.pages)
+            if candidate not in existing_pages and candidate is not page
+        )
+        for candidate in candidates:
+            if candidate.is_closed():
+                continue
+            if (
+                await has_account_creation_form(candidate)
+                or await has_one_time_code_input(candidate)
+            ):
+                return True
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        await page.wait_for_timeout(min(250, int(remaining * 1000)))
+    logger.warning(
+        "Account-creation action on %s changed the page, but no registration or "
+        "verification form was detected",
+        _safe_url_for_log(page.url),
+    )
+    return False
+
+
+async def click_rejected_login_fallback(page: Page) -> str | None:
+    if page.is_closed():
+        return None
+    if await has_account_creation_form(page):
+        return "registration"
+    if await click_account_creation_action(page):
+        return "registration"
+    if await click_alternative_auth_action(page):
+        return "alternative"
+    if await click_guest_application_action(page):
+        return "guest"
+    return None
+
+
+async def submit_registration_form(page: Page) -> bool:
+    if page.is_closed() or not await has_account_creation_form(page):
+        return False
+    if await click_authentication_submit(page, registration=True):
+        return True
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
         email = frame.locator(
-            '[data-automation-id="email"], input[type="email"], input[autocomplete="email"]'
+            '[data-automation-id="email"], input[type="email"], '
+            'input[autocomplete="email"], input[name*="email" i], '
+            'input[id*="email" i], input[name*="username" i], '
+            'input[id*="username" i]'
         )
         password = frame.locator(
             '[data-automation-id="password"], input[type="password"]:not([id*="verify" i]):not([name*="verify" i])'
@@ -760,30 +1418,28 @@ async def submit_registration_form(page: Page) -> bool:
             'input[type="password"][id*="verify" i], '
             'input[type="password"][name*="verify" i], '
             'input[type="password"][name*="confirm" i]'
+            ', input[type="password"][id*="conf" i], '
+            'input[type="password"][name*="conf" i]'
         )
         try:
             email_count = await email.count()
             password_count = await password.count()
             verify_count = await verify.count()
-            if email_count and password_count and (
-                verify_count or password_count >= 2
+            if not email_count or not password_count:
+                continue
+            email_value = (await email.first.input_value()).strip()
+            password_value = (await password.first.input_value()).strip()
+            verify_value = (
+                (await verify.first.input_value()).strip()
+                if verify_count
+                else ""
+            )
+            if (
+                not email_value
+                or not password_value
+                or (verify_count and verify_value != password_value)
             ):
-                email_value = (await email.first.input_value()).strip()
-                password_value = (
-                    await password.first.input_value()
-                ).strip()
-                verify_value = (
-                    await verify.first.input_value()
-                ).strip() if verify_count else ""
-                if (
-                    not email_value
-                    or not password_value
-                    or (
-                        verify_count
-                        and verify_value != password_value
-                    )
-                ):
-                    continue
+                continue
 
             submit = frame.locator(
                 '[data-automation-id="createAccountSubmitButton"], '
@@ -792,6 +1448,29 @@ async def submit_registration_form(page: Page) -> bool:
             if await submit.count():
                 button = submit.first
                 if await button.is_visible() and await button.is_enabled():
+                    form_ready = await button.evaluate("""button => {
+                      const form = button.form || button.closest('form');
+                      if (!form) return true;
+                      const visible = el => !!(
+                        el.offsetWidth || el.offsetHeight || el.getClientRects().length
+                      );
+                      return [...form.querySelectorAll(
+                        'input:not([type=hidden]):not([type=submit]):not([type=button]),select,textarea'
+                      )].filter(visible).every(el => {
+                        if (!el.required && el.getAttribute('aria-required') !== 'true') {
+                          return true;
+                        }
+                        if (el.disabled || el.readOnly) return false;
+                        if (el.type === 'checkbox') return el.checked;
+                        if (el.type === 'radio') {
+                          return [...form.querySelectorAll('input[type="radio"]')]
+                            .some(peer => peer.name === el.name && peer.checked);
+                        }
+                        return String(el.value || '').trim().length > 0;
+                      });
+                    }""")
+                    if not form_ready:
+                        continue
                     overlay = frame.locator(
                         '[data-automation-id="click_filter"][aria-label="Create Account"]'
                     )
@@ -823,9 +1502,14 @@ async def click_authentication_submit(page: Page, registration: bool = False) ->
         const controls = [...form.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select')]
           .filter(visible);
         const incomplete = controls.some(el =>
-          el.required &&
+          (el.required ||
+           (registration && el.getAttribute('aria-required') === 'true')) &&
           (el.disabled || el.readOnly ||
-           (el.type === 'checkbox' ? !el.checked : !String(el.value || '').trim()))
+           (el.type === 'checkbox' ? !el.checked :
+            el.type === 'radio'
+              ? ![...form.querySelectorAll('input[type="radio"]')]
+                  .some(peer => peer.name === el.name && peer.checked)
+              : !String(el.value || '').trim())
         );
         if (incomplete) continue;
         const buttons = [
@@ -856,19 +1540,37 @@ async def click_authentication_submit(page: Page, registration: bool = False) ->
     except PlaywrightError:
         if page.is_closed():
             return False
-    try:
-        submitted_forms = await page.evaluate(
-            """() => [...document.querySelectorAll('form')]
-              .filter(form =>
-                form.dataset.autoAuthSubmitted === '1'
-                && !!(form.offsetWidth || form.offsetHeight || form.getClientRects().length)
-              ).length"""
-        )
-        if submitted_forms:
-            return False
-    except PlaywrightError:
-        if page.is_closed():
-            return False
+    submitted_controls = page.locator('[data-auto-auth-submitted="1"]:visible')
+    if await submitted_controls.count():
+        return False
+    if registration:
+        try:
+            incomplete_forms = await page.evaluate("""() => {
+              const visible = el => !!(
+                el.offsetWidth || el.offsetHeight || el.getClientRects().length
+              );
+              return [...document.querySelectorAll('form')].some(form =>
+                visible(form) && [...form.querySelectorAll(
+                  'input:not([type=hidden]):not([type=submit]):not([type=button]),select,textarea'
+                )].filter(visible).some(el => {
+                  if (!el.required && el.getAttribute('aria-required') !== 'true') {
+                    return false;
+                  }
+                  if (el.disabled || el.readOnly) return true;
+                  if (el.type === 'checkbox') return !el.checked;
+                  if (el.type === 'radio') {
+                    return ![...form.querySelectorAll('input[type="radio"]')]
+                      .some(peer => peer.name === el.name && peer.checked);
+                  }
+                  return !String(el.value || '').trim();
+                })
+              );
+            }""")
+            if incomplete_forms:
+                return False
+        except PlaywrightError:
+            if page.is_closed():
+                return False
     pattern = (
         r"\b(?:create (?:an? )?account|sign up|signup|register|submit|continue|next)\b"
         if registration
@@ -878,6 +1580,9 @@ async def click_authentication_submit(page: Page, registration: bool = False) ->
         locator = page.get_by_role(role, name=re.compile(pattern, re.I))
         if await locator.count():
             try:
+                await locator.first.evaluate(
+                    "element => element.dataset.autoAuthSubmitted = '1'"
+                )
                 await locator.first.click(timeout=5000)
                 await page.wait_for_timeout(1500)
                 return True
@@ -886,6 +1591,9 @@ async def click_authentication_submit(page: Page, registration: bool = False) ->
     try:
         submit = page.locator('input[type="submit"]:visible')
         if await submit.count():
+            await submit.first.evaluate(
+                "element => element.dataset.autoAuthSubmitted = '1'"
+            )
             await submit.first.click(timeout=5000)
             await page.wait_for_timeout(1500)
             return True
@@ -1069,8 +1777,16 @@ def has_application_fields(fields: list[dict]) -> bool:
         re.IGNORECASE,
     )
     candidates = []
+    job_listing_page = False
     for field in fields:
-        if not field.get("visible", True) or field.get("type") == "search":
+        page_url = str(field.get("page_url") or "")
+        if is_job_detail_page(page_url):
+            job_listing_page = True
+        if (
+            not field.get("visible", True)
+            or field.get("type") == "search"
+            or field.get("is_search_field")
+        ):
             continue
         description = " ".join(
             str(field.get(key) or "")
@@ -1080,6 +1796,8 @@ def has_application_fields(fields: list[dict]) -> bool:
             continue
         if NON_APPLICATION_FIELD.search(description):
             continue
+        if job_listing_page and not APPLICATION_FIELD_EVIDENCE.search(description):
+            continue
         candidates.append((description, field))
 
     if any(application_evidence.search(description) for description, _ in candidates):
@@ -1088,6 +1806,19 @@ def has_application_fields(fields: list[dict]) -> bool:
     # Require more than one generic control so a language/search alert cannot
     # masquerade as an application form.
     return len(candidates) >= 2
+
+
+def is_application_route(url: str) -> bool:
+    path = urlparse(url).path.casefold()
+    return bool(re.search(r"/(?:apply|application)(?:/|$)", path))
+
+
+def is_job_detail_page(url: str) -> bool:
+    """A job listing is not an application form, even when it has an alert email box."""
+    path = urlparse(url).path.casefold().rstrip("/")
+    if is_application_route(url):
+        return False
+    return bool(re.search(r"/(?:job|jobs)(?:/|$)", path))
 
 
 async def wait_for_application_fields(page: Page, timeout_ms: int = 3000) -> list[dict]:
@@ -1257,8 +1988,84 @@ async def open_application_form(
             await page.wait_for_timeout(250)
     except PlaywrightError:
         pass
+
+    async def is_application_form(candidate_page: Page, fields: list[dict]) -> bool:
+        if not has_application_fields(fields):
+            return False
+        if is_application_route(candidate_page.url):
+            return True
+        if any(
+            APPLICATION_FIELD_EVIDENCE.search(
+                " ".join(
+                    str(field.get(key) or "")
+                    for key in ("label", "name", "placeholder")
+                )
+            )
+            for field in fields
+        ):
+            return True
+        return (await _find_open_application_action(candidate_page)) is None
+
+    attempted_action_states: set[tuple[str, str, str]] = set()
+
+    async def click_application_link(
+        current_page: Page,
+        link_frame: Frame,
+        link: Locator,
+    ) -> Page:
+        validate_job_url(await link.evaluate("element => element.href"))
+        action_signature = (
+            link_frame.url,
+            (await link_frame.locator("body").inner_text(timeout=1500)).strip(),
+            await link.evaluate("element => element.outerHTML"),
+        )
+        if action_signature in attempted_action_states:
+            return await find_live_application_page(current_page)
+        attempted_action_states.add(action_signature)
+
+        existing_pages = set(current_page.context.pages)
+        await link.click(timeout=15000)
+        try:
+            await link_frame.wait_for_load_state(
+                "domcontentloaded",
+                timeout=10000,
+            )
+        except PlaywrightError as error:
+            if not link_frame.is_detached() and not _is_navigation_race(error):
+                logger.debug("Could not wait for application link navigation: %s", error)
+        if not current_page.is_closed():
+            await current_page.wait_for_timeout(500)
+
+        for candidate in reversed(current_page.context.pages):
+            if candidate.is_closed():
+                continue
+            if candidate is not current_page and candidate not in existing_pages:
+                try:
+                    await candidate.wait_for_load_state(
+                        "domcontentloaded",
+                        timeout=10000,
+                    )
+                except PlaywrightError as error:
+                    if not candidate.is_closed() and not _is_navigation_race(error):
+                        logger.debug("Could not wait for application popup: %s", error)
+            try:
+                fields = await inspect(candidate)
+                if await has_authentication_gate(candidate) or await is_application_form(
+                    candidate,
+                    fields,
+                ):
+                    return candidate
+            except PlaywrightError as error:
+                if candidate.is_closed() or _is_navigation_race(error):
+                    continue
+                raise
+        return await find_live_application_page(current_page)
+
     try:
-        if has_application_fields(await inspect(page)):
+        if not is_job_detail_page(page.url) and await is_application_form(
+            page,
+            await inspect(page),
+        ):
             return page
     except PlaywrightError:
         if page.is_closed():
@@ -1267,13 +2074,78 @@ async def open_application_form(
     # Always begin a job-page run with consent/chatbot discovery, in that order.
     await accept_cookie_consent(page)
     await dismiss_chatbot_widget(page)
+    # Career pages often have unrelated email fields, so on a known job detail
+    # route open the visible Apply CTA before running generic form detection or
+    # asking the vision model to identify page actions.
+    if is_job_detail_page(page.url):
+        apply_cta = re.compile(
+            r"\bapply(?:\s+now|\s+for\s+(?:this\s+)?(?:job|role|position))?\b",
+            re.I,
+        )
+        for frame in list(page.frames):
+            if frame.is_detached():
+                continue
+            for role in ("link", "button"):
+                controls = frame.get_by_role(role, name=apply_cta)
+                try:
+                    for index in range(await controls.count()):
+                        control = controls.nth(index)
+                        if not await control.is_visible() or not await control.is_enabled():
+                            continue
+                        href = await control.get_attribute("href")
+                        if href and role == "link":
+                            try:
+                                return await click_application_link(
+                                    page,
+                                    frame,
+                                    control,
+                                )
+                            except HTTPException:
+                                continue
+
+                        old_url = page.url
+                        old_frame_url = frame.url
+                        action_signature = (
+                            frame.url,
+                            (await frame.locator("body").inner_text(timeout=1500)).strip(),
+                            await control.evaluate("element => element.outerHTML"),
+                        )
+                        if action_signature in attempted_action_states:
+                            continue
+                        attempted_action_states.add(action_signature)
+                        await control.click(timeout=5000)
+                        try:
+                            await frame.wait_for_load_state(
+                                "domcontentloaded",
+                                timeout=10000,
+                            )
+                        except PlaywrightError:
+                            pass
+                        if page.url != old_url or frame.url != old_frame_url:
+                            return await find_live_application_page(page)
+                        for candidate in reversed(page.context.pages):
+                            if candidate is page or candidate.is_closed():
+                                continue
+                            try:
+                                await candidate.wait_for_load_state(
+                                    "domcontentloaded",
+                                    timeout=5000,
+                                )
+                            except PlaywrightError:
+                                pass
+                            if await is_application_form(candidate, await inspect(candidate)):
+                                return candidate
+                        if await is_application_form(page, await inspect(page)):
+                            return page
+                except PlaywrightError:
+                    continue
 
     async def find_vision_actions() -> list[dict]:
         screenshot = await page.screenshot(full_page=True)
         return await find_page_actions_with_vision(screenshot)
 
     try:
-        dom_action = await page.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
+        dom_action = await _find_open_application_action(page)
         body_text = await page.locator("body").inner_text(timeout=1500)
         priority_action_visible = bool(
             PRIORITY_PAGE_ACTION_PATTERN.search(body_text)
@@ -1347,7 +2219,7 @@ async def open_application_form(
                         const control = element.closest(
                             'button, input, [role="button"], a'
                         ) || element;
-                        return !!control.closest('form') && (
+                        return !!(control.form || control.closest('form')) && (
                             control.matches('button[type="submit"], input[type="submit"]')
                             || control.type === 'submit'
                         );
@@ -1355,16 +2227,18 @@ async def open_application_form(
                 )
                 if is_form_submit:
                     continue
-                async with page.expect_navigation(timeout=10000, wait_until="domcontentloaded"):
-                    await locator.click(timeout=5000)
+                action_signature = (
+                    page.url,
+                    (await page.locator("body").inner_text(timeout=1500)).strip(),
+                    await locator.evaluate("element => element.outerHTML"),
+                )
+                if action_signature in attempted_action_states:
+                    continue
+                attempted_action_states.add(action_signature)
+                await locator.click(timeout=5000)
                 await page.wait_for_timeout(1000)
-        except (PlaywrightError, PlaywrightTimeoutError):
-            try:
-                locator = page.get_by_text(action["label"], exact=False).first
-                if await locator.is_visible():
-                    await locator.click(timeout=5000, force=True)
-            except PlaywrightError:
-                pass
+        except (PlaywrightError, PlaywrightTimeoutError) as error:
+            logger.debug("Could not open application control %r: %s", action["label"], error)
 
     await accept_cookie_consent(page)
     try:
@@ -1415,9 +2289,9 @@ async def open_application_form(
             if live_page is not page:
                 page = live_page
             live_fields = await inspect(page)
-            if has_application_fields(live_fields):
+            if await is_application_form(page, live_fields):
                 return page
-            action = await page.evaluate(OPEN_APPLICATION_ACTION_SCRIPT)
+            action_match = await _find_open_application_action(page)
         except PlaywrightError as error:
             if page.is_closed() and _is_page_closed_error(error):
                 return page
@@ -1427,32 +2301,45 @@ async def open_application_form(
                 return page
             continue
 
-        if not action:
+        if not action_match:
             return page
+        action_frame, action = action_match
 
         if action["kind"] == "link":
             try:
-                target_url = validate_job_url(urljoin(page.url, action["href"]))
+                link = action_frame.locator("a[href]").nth(action["index"])
+                await click_application_link(
+                    page,
+                    action_frame,
+                    link,
+                )
             except HTTPException:
                 return page
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(500)
             continue
 
-        button = page.locator(
-            'button:not(:disabled), [role="button"]:not([aria-disabled="true"])'
+        button = action_frame.locator(
+            'button:not(:disabled), [role="button"]:not([aria-disabled="true"]), '
+            'input[type="button"], input[type="submit"]'
         ).nth(action["index"])
         try:
+            action_signature = (
+                action_frame.url,
+                (await action_frame.locator("body").inner_text(timeout=1500)).strip(),
+                await button.evaluate("element => element.outerHTML"),
+            )
+            if action_signature in attempted_action_states:
+                return page
+            attempted_action_states.add(action_signature)
             popup_task = page.context.wait_for_event("popup", timeout=1000)
             try:
-                await button.evaluate("element => element.click()")
+                await button.click(timeout=5000)
             except PlaywrightError:
                 await button.click(timeout=5000, force=True)
             try:
                 popup = await popup_task
                 await popup.wait_for_load_state("domcontentloaded", timeout=30000)
                 popup_fields = await wait_for_application_fields(popup, timeout_ms=5000)
-                if has_application_fields(popup_fields):
+                if await is_application_form(popup, popup_fields):
                     return popup
                 return await find_live_application_page(popup)
             except PlaywrightTimeoutError:
@@ -1462,7 +2349,7 @@ async def open_application_form(
             except PlaywrightError:
                 pass
             fields = await wait_for_application_fields(page, timeout_ms=3000)
-            if has_application_fields(fields) or await has_authentication_gate(page):
+            if await is_application_form(page, fields) or await has_authentication_gate(page):
                 return page
             await page.wait_for_timeout(300)
         except PlaywrightError:

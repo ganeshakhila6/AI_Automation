@@ -52,7 +52,17 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     credentials_encryption_key: str = ""
     allowed_domains: str = ""
+    external_auth_hosts: str = "accounts.google.com"
     playwright_headless: bool = False
     @property
     def domain_allowlist(self): return {x.strip().lower() for x in self.allowed_domains.split(",") if x.strip()}
+
+    @property
+    def external_auth_host_allowlist(self) -> set[str]:
+        return {
+            host.strip().casefold().rstrip(".")
+            for host in self.external_auth_hosts.split(",")
+            if host.strip()
+        }
+
 settings = Settings()

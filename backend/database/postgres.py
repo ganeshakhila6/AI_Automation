@@ -1714,10 +1714,11 @@ class PostgreSQLStore:
         assert self.pool is not None
         table = "resumes" if collection_name == "resume" else "supporting_documents"
         id_column = "resume_id" if collection_name == "resume" else "document_id"
+        mime_type_column = ", mime_type" if collection_name == "resume" else ""
         async with self.pool.acquire() as connection:
             row = await connection.fetchrow(
                 f"""
-                SELECT original_filename, file_path, mime_type, file_data, extracted_text
+                SELECT original_filename, file_path{mime_type_column}, file_data, extracted_text
                 FROM {table}
                 WHERE {id_column} = $1
                 """,
@@ -1770,10 +1771,25 @@ class PostgreSQLStore:
                         set_document.get("updated_at") or document.get("updated_at"),
                         document["candidate_id"],
                     )
-                elif collection_name == "supporting_documents" and "parsed_profile" in set_document:
+                elif collection_name == "supporting_documents" and any(
+                    key in set_document
+                    for key in ("file_data", "extracted_text", "parsed_profile")
+                ):
                     await connection.execute(
-                        "UPDATE supporting_documents SET parsed_profile=$1::jsonb WHERE document_id=$2",
-                        json.dumps(set_document["parsed_profile"], default=_json_default),
+                        """
+                        UPDATE supporting_documents
+                        SET parsed_profile=COALESCE($1::jsonb, parsed_profile),
+                            file_data=COALESCE($2, file_data),
+                            extracted_text=COALESCE($3, extracted_text)
+                        WHERE document_id=$4
+                        """,
+                        (
+                            json.dumps(set_document["parsed_profile"], default=_json_default)
+                            if "parsed_profile" in set_document
+                            else None
+                        ),
+                        set_document.get("file_data"),
+                        set_document.get("extracted_text"),
                         document["document_id"],
                     )
                 elif collection_name == "applications":
@@ -1800,13 +1816,16 @@ class PostgreSQLStore:
                         set_document.get("updated_at"),
                         document["application_id"],
                     )
+                persisted_document = dict(document)
+                if collection_name == "supporting_documents":
+                    persisted_document.pop("file_data", None)
                 await connection.execute(
                     """
                     UPDATE application_documents
                     SET document_json = $1::jsonb
                     WHERE collection_name = $2 AND document_id = $3
                     """,
-                    json.dumps(document, default=_json_default),
+                    json.dumps(persisted_document, default=_json_default),
                     collection_name,
                     row["document_id"],
                 )

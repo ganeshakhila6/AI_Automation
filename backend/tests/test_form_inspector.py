@@ -118,6 +118,110 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertTrue(form_inspector.has_application_fields(fields))
 
+    async def test_apply_is_clicked_before_filling_a_service_email_field(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>Email<input type="email" name="email"></label>
+                   <input type="button" value="Apply Now" onclick="
+                     document.body.innerHTML='<label>First name<input name=first_name></label>'
+                   ">"""
+            )
+
+            await form_inspector.open_application_form(page)
+            fields = await form_inspector.inspect(page)
+
+            self.assertEqual([field["label"] for field in fields], ["First name"])
+            await browser.close()
+
+    async def test_interested_button_opens_application_form(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                    document.body.innerHTML =
+                      '<label>First Name<input name=first_name></label>' +
+                      '<label>Last Name<input name=last_name required></label>' +
+                      '<label>Email<input name=email type=email></label>';
+                  ">I'm interested</button>"""
+            )
+
+            with patch.object(
+                form_inspector,
+                "find_page_actions_with_vision",
+                new_callable=AsyncMock,
+            ) as vision:
+                opened = await form_inspector.open_application_form(page)
+
+            fields = await form_inspector.wait_for_application_fields(
+                opened,
+                timeout_ms=1000,
+            )
+            self.assertTrue(form_inspector.has_application_fields(fields))
+            self.assertEqual(
+                [field["label"] for field in fields],
+                ["First Name", "Last Name", "Email"],
+            )
+            vision.assert_not_awaited()
+            await browser.close()
+
+    async def test_apply_button_inside_iframe_is_clicked(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content("<iframe></iframe>")
+            frame = page.frames[1]
+            await frame.set_content(
+                """<button type="button" onclick="
+                     document.body.innerHTML='<label>First name<input name=first_name></label>'
+                   ">Apply Now</button>"""
+            )
+
+            await form_inspector.open_application_form(page)
+            fields = await form_inspector.inspect(page)
+
+            self.assertEqual([field["label"] for field in fields], ["First name"])
+            await browser.close()
+
+    async def test_job_detail_apply_submit_button_inside_iframe_is_clicked(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def serve_job_page(route):
+                await route.fulfill(body="<iframe></iframe>")
+
+            await page.route(
+                "https://careers.example.com/jobs/role",
+                serve_job_page,
+            )
+            await page.goto(
+                "https://careers.example.com/jobs/role",
+                wait_until="domcontentloaded",
+            )
+            frame = page.frames[1]
+            await frame.set_content(
+                """<div class="cookie-consent-modal" role="dialog">
+                     <p>This site uses cookies. By continuing, you consent to their use.</p>
+                     <button onclick="this.closest('[role=dialog]').remove()">OK</button>
+                     <button>Decline</button>
+                   </div>
+                   <form>
+                     <button type="submit" onclick="
+                       event.preventDefault();
+                       document.body.innerHTML='<label>First name<input name=first_name></label>'
+                     ">Apply Now</button>
+                   </form>"""
+            )
+
+            await form_inspector.open_application_form(page)
+            fields = await form_inspector.inspect(page)
+
+            self.assertEqual([field["label"] for field in fields], ["First name"])
+            await browser.close()
+
     async def test_accepts_cookie_consent_automatically(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -131,6 +235,41 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(await form_inspector.accept_cookie_consent(page))
             await page.wait_for_timeout(300)
+            self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
+            await browser.close()
+
+    async def test_accepts_ok_cookie_consent_in_cookie_dialog(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div class="cookie-consent-modal" role="dialog">
+                    <p>This site uses cookies. By continuing, you consent to their use.</p>
+                    <button onclick="this.closest('[role=dialog]').remove()">OK</button>
+                    <button>Decline</button>
+                   </div>"""
+            )
+
+            self.assertTrue(await form_inspector.has_cookie_consent_banner(page))
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
+            await page.wait_for_timeout(300)
+            self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
+            await browser.close()
+
+    async def test_detects_and_accepts_plain_accept_cookie_dialog(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div role="dialog" aria-modal="true">
+                    <p>We use cookies and other tracking technologies to improve your experience.</p>
+                    <button onclick="this.closest('[role=dialog]').remove()">Accept</button>
+                    <button>Manage Settings</button>
+                   </div>"""
+            )
+
+            self.assertTrue(await form_inspector.has_cookie_consent_banner(page))
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
             self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
             await browser.close()
 
@@ -168,6 +307,239 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await browser.close()
         finally:
             form_inspector.validate_job_url = original_validator
+
+    async def test_clicks_apply_link_to_preserve_client_side_route(self):
+        original_validator = form_inspector.validate_job_url
+        form_inspector.validate_job_url = lambda url: url
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                job_url = (
+                    "https://jobs.example.com/jobs/results/"
+                    "123-ai-engineer/"
+                )
+                application_url = (
+                    "https://jobs.example.com/about/careers/applications/"
+                    "apply?jobId=valid"
+                )
+
+                async def fulfill_pages(route):
+                    request_url = route.request.url
+                    if request_url == job_url:
+                        body = """<a href="./apply?jobId=invalid"
+                            aria-label="Apply for this job"
+                            onclick="event.preventDefault(); window.location.href=
+                            '/about/careers/applications/apply?jobId=valid'">Apply</a>"""
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body=body,
+                        )
+                    elif request_url == application_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="<label>Email address<input name='email'></label>",
+                        )
+                    else:
+                        await route.fulfill(
+                            status=404,
+                            content_type="text/html",
+                            body="Not found",
+                        )
+
+                await page.route("**/*", fulfill_pages)
+                await page.goto(job_url)
+
+                opened = await form_inspector.open_application_form(page)
+                fields = await form_inspector.wait_for_application_fields(
+                    opened,
+                    timeout_ms=1000,
+                )
+
+                self.assertEqual(opened.url, application_url)
+                self.assertTrue(form_inspector.has_application_fields(fields))
+                await browser.close()
+        finally:
+            form_inspector.validate_job_url = original_validator
+
+    async def test_dom_discovered_apply_link_preserves_client_side_route(self):
+        original_validator = form_inspector.validate_job_url
+        form_inspector.validate_job_url = lambda url: url
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                page = await browser.new_page()
+                start_url = "https://jobs.example.com/start"
+                application_url = (
+                    "https://jobs.example.com/about/careers/applications/"
+                    "apply?jobId=valid"
+                )
+
+                async def fulfill_pages(route):
+                    request_url = route.request.url
+                    if request_url == start_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="""<a href="./apply?jobId=invalid"
+                                aria-label="Apply for this role"
+                                onclick="event.preventDefault(); window.location.href=
+                                '/about/careers/applications/apply?jobId=valid'">
+                                Apply
+                            </a>""",
+                        )
+                    elif request_url == application_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="<label>Email address<input name='email'></label>",
+                        )
+                    else:
+                        await route.fulfill(
+                            status=404,
+                            content_type="text/html",
+                            body="Not found",
+                        )
+
+                await page.route("**/*", fulfill_pages)
+                await page.goto(start_url)
+
+                with patch.object(
+                    form_inspector,
+                    "find_page_actions_with_vision",
+                    new=AsyncMock(return_value=[]),
+                ):
+                    opened = await form_inspector.open_application_form(page)
+
+                fields = await form_inspector.wait_for_application_fields(
+                    opened,
+                    timeout_ms=1000,
+                )
+                self.assertEqual(opened.url, application_url)
+                self.assertTrue(form_inspector.has_application_fields(fields))
+                await browser.close()
+        finally:
+            form_inspector.validate_job_url = original_validator
+
+    async def test_apply_link_opens_application_popup(self):
+        original_validator = form_inspector.validate_job_url
+        form_inspector.validate_job_url = lambda url: url
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                context = await browser.new_context()
+                job_url = "https://jobs.example.com/jobs/123-engineer/"
+                application_url = "https://jobs.example.com/application"
+
+                async def fulfill_pages(route):
+                    request_url = route.request.url
+                    if request_url == job_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body=(
+                                f'<a href="{application_url}" target="_blank">'
+                                "Apply</a>"
+                            ),
+                        )
+                    elif request_url == application_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body="<label>First name<input name='first_name'></label>",
+                        )
+                    else:
+                        await route.fulfill(
+                            status=404,
+                            content_type="text/html",
+                            body="Not found",
+                        )
+
+                await context.route("**/*", fulfill_pages)
+                page = await context.new_page()
+                await page.goto(job_url)
+
+                opened = await form_inspector.open_application_form(page)
+                fields = await form_inspector.wait_for_application_fields(
+                    opened,
+                    timeout_ms=1000,
+                )
+
+                self.assertIsNot(opened, page)
+                self.assertEqual(opened.url, application_url)
+                self.assertTrue(form_inspector.has_application_fields(fields))
+                await browser.close()
+        finally:
+            form_inspector.validate_job_url = original_validator
+
+    async def test_apply_popup_with_sign_in_or_signup_choice_is_detected(self):
+        original_validator = form_inspector.validate_job_url
+        form_inspector.validate_job_url = lambda url: url
+        try:
+            async with async_playwright() as playwright:
+                browser = await playwright.chromium.launch(headless=True)
+                context = await browser.new_context()
+                job_url = "https://jobs.example.com/jobs/123-engineer/"
+                signin_url = "https://jobs.example.com/userHome"
+
+                async def fulfill_pages(route):
+                    if route.request.url == job_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body=f'<a href="{signin_url}" target="_blank">Apply</a>',
+                        )
+                    elif route.request.url == signin_url:
+                        await route.fulfill(
+                            status=200,
+                            content_type="text/html",
+                            body=(
+                                "<h1>Sign in or create account</h1>"
+                                "<button onclick=\"document.body.dataset.authChoice='signin'\">"
+                                "Sign in</button>"
+                                "<button onclick=\"document.body.dataset.authChoice='signup'\">"
+                                "Create account</button>"
+                            ),
+                        )
+                    else:
+                        await route.fulfill(status=404, body="Not found")
+
+                await context.route("**/*", fulfill_pages)
+                page = await context.new_page()
+                await page.goto(job_url)
+                with patch.object(
+                    form_inspector,
+                    "find_page_actions_with_vision",
+                    new=AsyncMock(return_value=[]),
+                ):
+                    opened = await form_inspector.open_application_form(page)
+
+                self.assertIsNot(opened, page)
+                self.assertEqual(opened.url, signin_url)
+                self.assertTrue(await form_inspector.has_authentication_gate(opened))
+                self.assertTrue(await form_inspector.has_authentication_choice(opened))
+                self.assertTrue(await form_inspector.click_sign_in_choice(opened))
+                self.assertEqual(
+                    await opened.locator("body").get_attribute("data-auth-choice"),
+                    "signin",
+                )
+                await browser.close()
+        finally:
+            form_inspector.validate_job_url = original_validator
+
+    async def test_navigation_sign_in_link_is_not_an_authentication_gate(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                "<nav><a href='/login'>Sign in</a></nav>"
+                "<h1>Software Engineer</h1>"
+            )
+
+            self.assertFalse(await form_inspector.has_authentication_gate(page))
+            await browser.close()
 
     async def test_follows_redirect_page_with_application_fields(self):
         async with async_playwright() as playwright:
@@ -224,6 +596,30 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(form_inspector.has_application_fields(fields))
             self.assertEqual(fields[0]["label"], "Full name")
             vision.assert_not_awaited()
+            await browser.close()
+
+    async def test_apply_dropdown_skips_hidden_application_link_until_menu_opens(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<a href="/talentcommunity/apply/1459485633/?locale=en_US"
+                    class="btn btn-primary apply dialogApplyBtn"
+                    style="display:none">Apply now »</a>
+                    <button type="button" onclick="
+                      document.querySelector('.dialogApplyBtn').style.display='inline-block'
+                    ">Apply now ▲</button>"""
+            )
+
+            frame, action = await form_inspector._find_open_application_action(page)
+            self.assertEqual(action["kind"], "button")
+            await frame.locator("button").nth(action["index"]).click()
+
+            frame, action = await form_inspector._find_open_application_action(page)
+            self.assertEqual(action["kind"], "link")
+            self.assertTrue(
+                await frame.locator("a[href]").nth(action["index"]).is_visible()
+            )
             await browser.close()
 
     async def test_vision_timeout_does_not_block_application_discovery(self):
@@ -321,6 +717,49 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fields[0]["label"], "Full name")
             await browser.close()
 
+    async def test_does_not_click_the_same_apply_action_repeatedly(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                     window.clicks=(window.clicks||0)+1
+                   ">Apply Now</button>"""
+            )
+
+            with patch.object(
+                form_inspector,
+                "wait_for_application_fields",
+                new=AsyncMock(return_value=[]),
+            ):
+                await form_inspector.open_application_form(page)
+
+            self.assertEqual(await page.evaluate("window.clicks || 0"), 1)
+            await browser.close()
+
+    async def test_vision_apply_action_is_not_repeated_after_no_navigation(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<p>Autofill resume</p>
+                   <button type="button" onclick="
+                     window.clicks=(window.clicks||0)+1
+                   ">Apply Now</button>"""
+            )
+
+            with patch.object(
+                form_inspector,
+                "find_page_actions_with_vision",
+                new=AsyncMock(
+                    return_value=[{"action": "open_application", "label": "Apply Now"}]
+                ),
+            ):
+                await form_inspector.open_application_form(page)
+
+            self.assertEqual(await page.evaluate("window.clicks || 0"), 1)
+            await browser.close()
+
     async def test_clicks_role_button_apply_link_with_blocking_overlays(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -401,6 +840,67 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             fields = await form_inspector.inspect(page)
 
             self.assertFalse(form_inspector.has_application_fields(fields))
+            await browser.close()
+
+    async def test_job_search_form_on_deep_job_route_is_not_an_application(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form>
+                    <label>Keyword or job number<input name="keyword"></label>
+                    <label>Location<input name="location"></label>
+                    <button type="submit">Search</button>
+                   </form>"""
+            )
+
+            fields = await form_inspector.inspect(page)
+            job_url = "https://careers.example.com/job/-/-/34088/104451018768"
+            for field in fields:
+                field["page_url"] = job_url
+
+            self.assertTrue(form_inspector.is_job_detail_page(job_url))
+            self.assertTrue(all(field["is_search_field"] for field in fields))
+            self.assertFalse(form_inspector.has_application_fields(fields))
+            await browser.close()
+
+    async def test_cookie_covered_job_page_opens_apply_instead_of_search_fields(self):
+        job_url = "https://careers.example.com/job/-/-/34088/104451018768"
+        html = """<div role="dialog" aria-modal="true">
+                    <p>We use cookies and other tracking technologies.</p>
+                    <button onclick="this.closest('[role=dialog]').remove()">Accept</button>
+                    <button>Manage Settings</button>
+                   </div>
+                   <form>
+                    <label>Keyword or job number<input name="keyword"></label>
+                    <label>Location<input name="location"></label>
+                    <button type="submit">Search</button>
+                   </form>
+                   <button type="button" onclick="
+                    document.body.innerHTML='<label>First name<input name=first_name></label>'
+                   ">Apply Now</button>"""
+
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def serve_job_page(route):
+                await route.fulfill(status=200, content_type="text/html", body=html)
+
+            await page.route("https://careers.example.com/**", serve_job_page)
+            await page.goto(job_url)
+
+            self.assertTrue(await form_inspector.has_cookie_consent_banner(page))
+            self.assertFalse(
+                form_inspector.has_application_fields(await form_inspector.inspect(page))
+            )
+            application_page = await form_inspector.open_application_form(page)
+
+            self.assertIs(application_page, page)
+            self.assertFalse(await form_inspector.has_cookie_consent_banner(page))
+            fields = await form_inspector.inspect(page)
+            self.assertEqual([field["label"] for field in fields], ["First name"])
+            self.assertTrue(form_inspector.has_application_fields(fields))
             await browser.close()
 
     async def test_inspect_includes_resume_file_and_custom_dropdown_controls(self):
@@ -491,6 +991,26 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                     <button type="submit">Sign in</button>
                 </form>"""
             )
+
+            self.assertTrue(await form_inspector.has_authentication_gate(page))
+            await browser.close()
+
+    async def test_passkey_prompt_remains_a_manual_authentication_gate(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def serve_passkey_prompt(route):
+                await route.fulfill(
+                    content_type="text/html",
+                    body="<main>Use your passkey. Try another way.</main>",
+                )
+
+            await page.route(
+                "https://accounts.google.com/**",
+                serve_passkey_prompt,
+            )
+            await page.goto("https://accounts.google.com/signin/challenge/pk")
 
             self.assertTrue(await form_inspector.has_authentication_gate(page))
             await browser.close()
@@ -662,20 +1182,274 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             )
             await browser.close()
 
+    async def test_credentials_are_not_filled_on_external_auth_hosts(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def serve_external_sign_in(route):
+                await route.fulfill(
+                    content_type="text/html",
+                    body=(
+                        "<input type='email' name='email'>"
+                        "<input type='password' name='password'>"
+                    )
+                )
+
+            await page.route(
+                "https://accounts.example.com/**",
+                serve_external_sign_in,
+            )
+            await page.goto("https://accounts.example.com/signin")
+
+            self.assertEqual(
+                await form_inspector.fill_portal_credentials(
+                    page,
+                    "candidate@example.com",
+                    "portal-password",
+                    expected_host="careers.example.com",
+                ),
+                (False, False),
+            )
+            self.assertFalse(await form_inspector.fill_registration_password_fields(
+                page,
+                "portal-password",
+                expected_host="careers.example.com",
+            ))
+            self.assertEqual(
+                await form_inspector.fill_generic_registration_fields(
+                    page,
+                    "candidate@example.com",
+                    "portal-password",
+                    expected_host="careers.example.com",
+                ),
+                (False, False, False),
+            )
+            self.assertEqual(
+                await page.locator("input").evaluate_all(
+                    "inputs => inputs.map(input => input.value)"
+                ),
+                ["", ""],
+            )
+            await browser.close()
+
+    def test_external_auth_hosts_are_exact_and_configured(self):
+        allowed_hosts = {"accounts.google.com"}
+
+        self.assertTrue(
+            form_inspector.is_allowed_external_auth_host(
+                "accounts.google.com",
+                allowed_hosts,
+            )
+        )
+        self.assertFalse(
+            form_inspector.is_allowed_external_auth_host(
+                "accounts.google.com.attacker.example",
+                allowed_hosts,
+            )
+        )
+
     async def test_login_failure_triggers_account_creation_action(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             page = await browser.new_page()
             await page.set_content(
-                """<form>
+                """<div role="alert">Invalid email address or password. Please re-enter your login info.</div>
+                <h1>Career Opportunities: Sign In</h1>
+                <form>
                     <input type="email" name="email">
                     <input type="password" name="password">
-                    <p>Invalid password. No account was found.</p>
-                    <button type="button">Create account</button>
-                </form>"""
+                </form>
+                <p>Not a registered user yet?
+                  <a href="#" onclick="
+                    event.preventDefault();
+                    document.body.dataset.route='registration-started';
+                    setTimeout(() => {
+                      document.body.dataset.route='new-user';
+                      document.body.innerHTML='<h1>Create an account</h1><form><input type=email><input type=password autocomplete=new-password></form>';
+                    }, 2500);
+                  ">Create an account</a> to apply for our career opportunities.</p>"""
             )
             self.assertTrue(await form_inspector.has_login_failure(page))
             self.assertTrue(await form_inspector.click_account_creation_action(page))
+            self.assertEqual(
+                await page.locator("body").get_attribute("data-route"),
+                "new-user",
+            )
+            self.assertTrue(await form_inspector.has_account_creation_form(page))
+            await browser.close()
+
+    async def test_rejected_login_fallback_prioritizes_signup(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h1>Sign In</h1>
+                   <input type="email" name="email">
+                   <input type="password" name="password">
+                   <a href="#" onclick="
+                     event.preventDefault();
+                     document.body.dataset.selected='signup';
+                     document.body.innerHTML='<h1>Create an account</h1><form><input type=email><input type=password autocomplete=new-password></form>';
+                   ">Create an account</a>
+                   <a href="#" onclick="event.preventDefault(); document.body.dataset.selected='alternative'">
+                     Try another way
+                   </a>
+                   <a href="#" onclick="event.preventDefault(); document.body.dataset.selected='guest'">
+                     Apply as guest
+                   </a>"""
+            )
+
+            action = await form_inspector.click_rejected_login_fallback(page)
+
+            self.assertEqual(action, "registration")
+            self.assertEqual(
+                await page.locator("body").get_attribute("data-selected"),
+                "signup",
+            )
+            await browser.close()
+
+    async def test_account_creation_accepts_immediate_verification_page(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h1>Career Opportunities: Sign In</h1>
+                   <input type="email" name="email">
+                   <input type="password" name="password">
+                   <a href="#" onclick="
+                     event.preventDefault();
+                     document.body.innerHTML='<h1>Verify your email</h1><label>Verification code<input name=verification_code autocomplete=one-time-code></label>';
+                   ">Create an account</a>"""
+            )
+
+            self.assertTrue(
+                await form_inspector.click_account_creation_action(page)
+            )
+            self.assertTrue(await form_inspector.has_one_time_code_input(page))
+            await browser.close()
+
+    async def test_account_creation_navigates_to_same_origin_link_if_click_has_no_effect(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+
+            async def respond(route):
+                if route.request.url.endswith("/career/register"):
+                    body = (
+                        "<h1>Create an account</h1>"
+                        "<form><input type=email name=email></form>"
+                    )
+                else:
+                    body = """<h1>Career Opportunities: Sign In</h1>
+                        <input type=email name=email>
+                        <input type=password name=password>
+                        <a href="/career/register" onclick="event.preventDefault()">
+                          Not a registered user yet? Create an account
+                        </a>"""
+                await route.fulfill(status=200, content_type="text/html", body=body)
+
+            await page.route("https://portal.test/**", respond)
+            await page.goto("https://portal.test/career/login")
+
+            self.assertTrue(
+                await form_inspector.click_account_creation_action(page)
+            )
+            self.assertEqual(
+                page.url,
+                "https://portal.test/career/register",
+            )
+            await browser.close()
+
+    async def test_account_creation_requires_a_registration_page_transition(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h1>Career Opportunities: Sign In</h1>
+                   <form>
+                     <input type="email" name="email">
+                     <input type="password" name="password" autocomplete="new-password">
+                     <button type="submit">Sign In</button>
+                   </form>
+                   <a href="#" onclick="event.preventDefault()">Create an account</a>"""
+            )
+
+            self.assertFalse(await form_inspector.has_account_creation_form(page))
+            self.assertFalse(
+                await form_inspector.click_account_creation_action(page)
+            )
+            await browser.close()
+
+    async def test_non_transitioning_alternate_auth_does_not_block_account_creation(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h1>Sign In</h1>
+                   <a href="#" onclick="event.preventDefault()">Try another way</a>
+                   <a href="#" onclick="
+                     event.preventDefault();
+                     document.body.innerHTML='<h1>Create an account</h1><form><input type=email><input type=password autocomplete=new-password></form>';
+                   ">Create an account</a>"""
+            )
+
+            self.assertFalse(
+                await form_inspector.click_alternative_auth_action(page)
+            )
+            self.assertTrue(
+                await form_inspector.click_account_creation_action(page)
+            )
+            self.assertTrue(await form_inspector.has_account_creation_form(page))
+            await browser.close()
+
+    async def test_selects_guest_application_from_returning_user_login_page(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<h1>Returning user</h1>
+                   <label>User Name<input name="username"></label>
+                   <label>Password<input type="password" name="password"></label>
+                   <div onclick="document.body.dataset.route='guest'">Apply as Guest</div>
+                   <div onclick="document.body.dataset.route='new-user'">New User</div>"""
+            )
+
+            self.assertTrue(await form_inspector.has_authentication_gate(page))
+            self.assertTrue(await form_inspector.click_guest_application_action(page))
+            self.assertEqual(
+                await page.locator("body").get_attribute("data-route"),
+                "guest",
+            )
+            await browser.close()
+
+    async def test_detects_google_wrong_password_message(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                "<p>Wrong password. Try again or click Try another way.</p>"
+            )
+
+            self.assertTrue(await form_inspector.has_login_failure(page))
+            await browser.close()
+
+    async def test_clicks_alternative_auth_action(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                "<div role=\"menuitem\" onclick=\"document.body.dataset.authMethod='alternate'\">"
+                "Try another way</div>"
+            )
+
+            self.assertTrue(
+                await form_inspector.click_alternative_auth_action(page)
+            )
+            self.assertEqual(
+                await page.locator("body").get_attribute("data-auth-method"),
+                "alternate",
+            )
             await browser.close()
 
     async def test_filled_authentication_form_submits_automatically(self):
@@ -829,6 +1603,123 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await page.locator('input[name="dob"]').input_value(),
                 "2003-05-03",
+            )
+            await browser.close()
+
+    async def test_successfactors_registration_fields_fill_and_submit(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form>
+                    <label>Email Address:
+                      <input type="text" name="fbclc_userName" required>
+                    </label>
+                    <label>Retype Email Address:
+                      <input type="text" name="fbclc_emailConf" required>
+                    </label>
+                    <label>Choose Password:
+                      <input type="password" name="fbclc_pwd" required>
+                    </label>
+                    <label>Retype Password:
+                      <input type="password" name="fbclc_pwdConf" required>
+                    </label>
+                    <label>First Name:
+                      <input type="text" name="fbclc_fName" required>
+                    </label>
+                    <label>Last Name:
+                      <input type="text" name="fbclc_lName" required>
+                    </label>
+                    <label>Country/Region Code:
+                      <select name="fbclc_ituCode" required>
+                        <option value="1">UNITED STATES (+1)</option>
+                        <option value="91">INDIA (+91)</option>
+                      </select>
+                    </label>
+                    <label>Phone Number:
+                      <input type="text" name="fbclc_phoneNumber" required>
+                    </label>
+                    <label>Country/Region of Residence:
+                      <select name="fbclc_country" required>
+                        <option value="US">UNITED STATES</option>
+                        <option value="IN">INDIA</option>
+                      </select>
+                    </label>
+                    <button type="submit"
+                      onclick="event.preventDefault(); document.body.dataset.created='yes'">
+                      Create Account
+                    </button>
+                </form>"""
+            )
+
+            await form_inspector.fill_generic_registration_fields(
+                page,
+                "candidate@example.com",
+                "Candidate@2026Secure",
+                "Candidate Person",
+                candidate_profile={
+                    "first_name": "Candidate",
+                    "last_name": "Person",
+                    "phone": "+91 9876543210",
+                    "location": "India",
+                },
+            )
+            submitted = await form_inspector.submit_registration_form(page)
+
+            self.assertTrue(submitted)
+            self.assertEqual(
+                await page.locator('[name="fbclc_emailConf"]').input_value(),
+                "candidate@example.com",
+            )
+            self.assertEqual(
+                await page.locator('[name="fbclc_fName"]').input_value(),
+                "Candidate",
+            )
+            self.assertEqual(
+                await page.locator('[name="fbclc_lName"]').input_value(),
+                "Person",
+            )
+            self.assertEqual(
+                await page.locator('[name="fbclc_ituCode"]').input_value(),
+                "91",
+            )
+            self.assertEqual(
+                await page.locator('[name="fbclc_phoneNumber"]').input_value(),
+                "9876543210",
+            )
+            self.assertEqual(
+                await page.locator('[name="fbclc_country"]').input_value(),
+                "IN",
+            )
+            self.assertEqual(
+                await page.locator("body").get_attribute("data-created"),
+                "yes",
+            )
+            await browser.close()
+
+    async def test_registration_submit_waits_for_required_fields(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form>
+                    <input type="text" name="username" value="candidate@example.com" required>
+                    <input type="password" name="password" value="Candidate@2026Secure" required>
+                    <input type="password" name="confirm_password"
+                      value="Candidate@2026Secure" required>
+                    <input type="text" name="first_name" required>
+                    <button type="submit"
+                      onclick="event.preventDefault(); document.body.dataset.created='yes'">
+                      Create Account
+                    </button>
+                </form>"""
+            )
+
+            submitted = await form_inspector.submit_registration_form(page)
+
+            self.assertFalse(submitted)
+            self.assertIsNone(
+                await page.locator("body").get_attribute("data-created")
             )
             await browser.close()
 
