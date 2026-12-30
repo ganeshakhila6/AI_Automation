@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -110,6 +111,36 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
             application["job_url"] == url
             for application in self.applications.documents
         ))
+
+    async def test_batch_processor_runs_application_urls_sequentially(self):
+        application_ids = ["application-1", "application-2", "application-3"]
+        original_run_application = main.run_application
+        original_find_one = main.db.applications.find_one
+        calls = []
+
+        async def fake_run(application_id):
+            calls.append(application_id)
+            await asyncio.sleep(0)
+
+        async def fake_find_one(query, projection=None):
+            application_id = query["application_id"]
+            return {
+                "application_id": application_id,
+                "application_status": "Ready for review",
+            }
+
+        main.queued_application_ids.update(application_ids)
+        main.run_application = fake_run
+        main.db.applications.find_one = fake_find_one
+        try:
+            await main.process_application_batch(application_ids, "batch-sequential")
+        finally:
+            main.run_application = original_run_application
+            main.db.applications.find_one = original_find_one
+            main.queued_application_ids.difference_update(application_ids)
+
+        self.assertEqual(calls, application_ids)
+
 
     async def test_duplicate_urls_in_one_click_open_only_one_page(self):
         background = BackgroundTasks()

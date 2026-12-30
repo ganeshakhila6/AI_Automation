@@ -126,7 +126,10 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
                 value = profile.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip()
-    if re.search(r"\b(?:state|province|region|county|administrative division)\b", description):
+    if (
+        re.search(r"\b(?:state|province|region|county|administrative division)\b", description)
+        and not re.search(r"\b(?:residence|residential|live|living)\b", description)
+    ):
         value = (
             profile.get("state")
             or profile.get("region")
@@ -221,6 +224,9 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
         country = profile.get("country")
         if isinstance(country, str) and country.strip():
             return country.strip()
+        country_of_residence = profile.get("country_of_residence")
+        if isinstance(country_of_residence, str) and country_of_residence.strip():
+            return country_of_residence.strip()
         if len(location_parts) >= 2:
             return location_parts[-1]
     if re.search(r"\b(?:state|province|region)\b", description):

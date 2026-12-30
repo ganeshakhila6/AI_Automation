@@ -9,6 +9,34 @@ from backend.services.resume_parser import (
 
 
 class ResumeProfileExtractionTests(unittest.TestCase):
+    def test_extracts_country_of_residence_alias(self):
+        supporting = supporting_profile(
+            "Q21. Country/Region of Residence?\nA. United States"
+        )
+        self.assertEqual(supporting["country"], "United States")
+
+    def test_preserves_exact_password_value(self):
+        supporting = supporting_profile(
+            "Q56. Password:  AbC!9  Space#  \n"
+        )
+        self.assertEqual(supporting["portal_password"], "AbC!9  Space#  ")
+
+    def test_extracts_password_without_separator_or_answer_prefix(self):
+        supporting = supporting_profile(
+            "Q56.Password\n(Akhila@03)"
+        )
+        self.assertEqual(supporting["portal_password"], "(Akhila@03)")
+
+    def test_password_is_recovered_from_raw_supporting_text_when_saved_profile_is_empty(self):
+        extracted_text = (
+            "Q55. Do you have a disability?\nA. No\n"
+            "Q56.Password\n(Akhila@03)"
+        )
+        saved_profile = {}
+        recovered = supporting_profile(extracted_text)
+        recovered.update(saved_profile)
+        self.assertEqual(recovered["portal_password"], "(Akhila@03)")
+
     def test_extracts_email_from_additional_details(self):
         supporting = supporting_profile(
             "Q1. What is your email address?\n"

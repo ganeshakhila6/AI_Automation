@@ -1,8 +1,10 @@
 import asyncio
 import io
+import re
 import unittest
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from playwright.async_api import Error as PlaywrightError
@@ -750,7 +752,17 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 "<form><input name='email'><button type='submit'>Apply now</button></form>"
             )
 
-            page = await form_inspector.open_application_form(page)
+            with patch.object(
+                form_inspector,
+                "run_open_application_controller",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(
+                        status="controller_unavailable",
+                        page=page,
+                    )
+                ),
+            ):
+                page = await form_inspector.open_application_form(page)
 
             self.assertEqual(await page.locator("input").input_value(), "")
             await browser.close()
@@ -775,6 +787,88 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 "person@example.com",
             )
             self.assertEqual(await page.locator("input[type=password]").input_value(), "")
+            await browser.close()
+
+    async def test_accenture_login_fields_are_filled_from_authorized_credentials(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form id="localAccountForm">
+                    <label for="signInName">Email Address</label>
+                    <input type="text" name="email" id="signInName">
+                    <label for="password">Password</label>
+                    <input type="password" name="Password" id="password">
+                    <button type="submit" id="next">SIGN IN</button>
+                </form>"""
+            )
+
+            filled_email, filled_password = await form_inspector.fill_portal_credentials(
+                page,
+                "candidate@example.com",
+                "ExactDocxPassword!",
+            )
+
+            self.assertTrue(filled_email)
+            self.assertTrue(filled_password)
+            self.assertEqual(
+                await page.locator("#signInName").input_value(),
+                "candidate@example.com",
+            )
+            self.assertEqual(
+                await page.locator("#password").input_value(),
+                "ExactDocxPassword!",
+            )
+            await browser.close()
+
+    async def test_accenture_start_application_action_is_detected(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<main>
+                    <a id="startApplication" href="/register">START APPLICATION</a>
+                </main>"""
+            )
+
+            self.assertTrue(
+                await form_inspector.click_account_creation_action(page)
+            )
+            await browser.close()
+
+    async def test_account_exists_and_forgot_password_actions_are_detected(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<p>The account already exists.</p>
+                   <a href="/forgot">Forgot Password?</a>"""
+            )
+
+            self.assertTrue(await form_inspector.has_account_exists_message(page))
+            self.assertTrue(await form_inspector.click_forgot_password_action(page))
+            await browser.close()
+
+    async def test_ey_apply_dropdown_opens_application_option(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div class="btn-group open">
+                    <button aria-haspopup="true" aria-label="Apply now">Apply now</button>
+                    <ul class="dropdown-menu">
+                        <li><a role="menuitem" href="/talentcommunity/apply/1459485633/">Apply Now</a></li>
+                    </ul>
+                </div>"""
+            )
+
+            apply = page.get_by_role("button", name="Apply now", exact=True)
+            await apply.click()
+            option = page.get_by_role(
+                "menuitem",
+                name=re.compile(r"apply now", re.I),
+            )
+            self.assertTrue(await option.count())
             await browser.close()
 
     async def test_login_email_overwrites_browser_autofill(self):

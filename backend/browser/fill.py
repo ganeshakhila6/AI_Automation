@@ -25,6 +25,26 @@ FIELD_SELECTOR = (
 )
 
 
+def _field_locator(page: Page, field: dict):
+    field_id = str(field.get("id") or "")
+    field_name = str(field.get("name") or "")
+    if field_id:
+        return page.locator(f"#{field_id}").first
+    if field_name:
+        return page.locator(f'[name="{field_name}"]').first
+    return page.locator(FIELD_SELECTOR).nth(field["index"])
+
+
+async def _safe_input_value(locator) -> str:
+    try:
+        tag_name = await locator.evaluate("element => element.tagName.toLowerCase()")
+        if tag_name not in {"input", "textarea", "select"}:
+            return ""
+        return (await locator.input_value()).strip()
+    except PlaywrightError:
+        return ""
+
+
 async def _custom_dropdown_options(page: Page, locator) -> list[dict]:
     try:
         await locator.click(timeout=3000)
@@ -434,7 +454,10 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
         str(field.get(key) or "")
         for key in ("label", "name", "placeholder", "context", "autocomplete")
     ).casefold()
-    if re.search(r"\b(?:state|province|region|county|administrative division)\b", description):
+    if (
+        re.search(r"\b(?:state|province|region|county|administrative division)\b", description)
+        and not re.search(r"\b(?:residence|residential|live|living)\b", description)
+    ):
         return (
             profile.get("state")
             or profile.get("region")
@@ -450,6 +473,28 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
         return profile.get("email")
     if re.search(r"\b(?:phone|telephone|mobile|cell|contact number)\b", description):
         return profile.get("phone")
+    if re.search(r"\b(?:country|region)\b.*\b(?:residence|residential|live|living)\b", description):
+        country = profile.get("country")
+        if isinstance(country, str) and country.strip():
+            return country.strip()
+        country_of_residence = profile.get("country_of_residence")
+        if isinstance(country_of_residence, str) and country_of_residence.strip():
+            return country_of_residence.strip()
+        location = str(profile.get("location") or "")
+        parts = [part.strip() for part in location.split(",") if part.strip()]
+        return parts[-1] if parts else None
+    if re.search(r"\b(?:date of birth|birth date|dob)\b", description):
+        value = profile.get("date_of_birth")
+        if isinstance(value, str) and value.strip():
+            match = re.match(r"\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})\s*", value)
+            if match:
+                day, month, year = match.groups()
+                return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+            match = re.match(r"\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*", value)
+            if match:
+                year, month, day = match.groups()
+                return f"{year}-{month.zfill(2)}-{day.zfill(2)}"
+            return value.strip()
     if re.search(r"(?:expected|desired).*(?:ctc|salary|compensation)", description):
         return profile.get("expected_ctc_lpa") or profile.get("expected_ctc")
     if re.search(r"(?:current|present).*(?:ctc|salary|compensation)", description):
@@ -670,6 +715,27 @@ async def fill_safe(
     profile: dict,
     resume_path: str = "",
 ) -> list[dict]:
+    credential_values = [
+        str(profile.get(key) or "")
+        for key in ("portal_password", "account_password", "login_password", "password")
+        if str(profile.get(key) or "")
+    ]
+    model_safe_resume_text = resume_text
+    for credential_value in credential_values:
+        model_safe_resume_text = model_safe_resume_text.replace(
+            credential_value,
+            "[REDACTED]",
+        )
+    model_profile = {
+        key: value
+        for key, value in profile.items()
+        if key not in {
+            "portal_password",
+            "account_password",
+            "login_password",
+            "password",
+        }
+    }
     resume_uploaded = await upload_resume(page, resume_path)
     if resume_uploaded:
         logger.info("Uploaded resume into the application resume/CV field.")
@@ -691,7 +757,7 @@ async def fill_safe(
             answer = country_code_answer
         if not isinstance(answer, str) or not answer.strip():
             continue
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
         try:
@@ -704,7 +770,7 @@ async def fill_safe(
                 if not await _select_native_option_reliably(locator, option, page):
                     continue
             else:
-                if (await locator.input_value()).strip():
+                if await _safe_input_value(locator):
                     continue
                 if re.search(r"\b(?:phone|telephone|mobile)\b",
                              " ".join(str(field.get(key) or "") for key in ("label","name","placeholder")), re.I):
@@ -726,7 +792,7 @@ async def fill_safe(
             continue
         if field.get("kind") != "custom_dropdown":
             continue
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if await locator.is_visible() and await locator.is_enabled():
             field["options"] = await _custom_dropdown_options(page, locator)
 
@@ -742,8 +808,8 @@ async def fill_safe(
             return await map_fields_with_openai_vision(
                 screenshot,
                 fields,
-                resume_text,
-                profile,
+                model_safe_resume_text,
+                model_profile,
             )
         except OpenAIError as error:
             logger.warning("Vision mapping unavailable; continuing without it: %s", error)
@@ -751,7 +817,7 @@ async def fill_safe(
 
     async def text_mapping():
         try:
-            return await map_fields_with_openai(fields, resume_text, profile)
+            return await map_fields_with_openai(fields, model_safe_resume_text, model_profile)
         except OpenAIError as error:
             logger.warning("Text/DOM mapping supplement failed: %s", error)
             return {}
@@ -788,10 +854,10 @@ async def fill_safe(
         ):
             answer = _format_phone(answer, field)
 
-        locator = page.locator(FIELD_SELECTOR).nth(field["index"])
+        locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
-        if field.get("kind") != "custom_dropdown" and (await locator.input_value()).strip():
+        if field.get("kind") != "custom_dropdown" and await _safe_input_value(locator):
             continue
         if field.get("kind") == "custom_dropdown":
             options = field.get("options", [])

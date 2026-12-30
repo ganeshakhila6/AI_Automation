@@ -414,6 +414,26 @@ class CandidateSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(update["application_status"], "Submitted")
         self.assertIsNotNone(update["submission_confirmation"])
 
+    async def test_manual_submission_is_not_overwritten_by_late_worker_update(self):
+        original_db = main.db
+        fake_db = FakeDatabase([], [])
+        fake_db.applications.find_one = AsyncMock(return_value={
+            "application_id": "application-1",
+            "candidate_id": "local-user",
+            "application_status": "Submitted",
+            "submission_confirmation": "2026-12-30T00:00:00Z",
+        })
+        main.db = fake_db
+        try:
+            result = await main.confirm_submission(
+                "application-1",
+                f"Bearer {settings.api_token}",
+            )
+        finally:
+            main.db = original_db
+
+        self.assertEqual(result, {"status": "Submitted", "already_confirmed": True})
+
 
 if __name__ == "__main__":
     unittest.main()

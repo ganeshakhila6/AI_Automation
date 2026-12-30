@@ -32,6 +32,8 @@ from backend.browser.form_inspector import (
     fill_signup_profile_fields,
     fill_generic_registration_fields,
     fill_one_time_code,
+    has_account_exists_message,
+    click_forgot_password_action,
     has_automation_challenge,
     has_captcha_challenge,
     has_unavailable_job_message,
@@ -61,11 +63,7 @@ from backend.services.resume_parser import (
 )
 from backend.services.document_cache import cache_document, get_cached_document
 from backend.services.field_mapper import OpenAIError
-from backend.services.portal_credentials import (
-    decrypt_password,
-    default_password,
-    encrypt_password,
-)
+from backend.services.portal_credentials import encrypt_password
 from backend.services.authentication import (
     hash_password,
     hash_session_token,
@@ -1203,12 +1201,65 @@ async def candidate_summaries(authorization:str|None=Header(None)):
     candidates=sorted(summaries.values(),key=lambda item:item["name"].casefold())
     return {"candidates":candidates}
 
-def queue_application(aid: str, background: BackgroundTasks) -> bool:
-    if aid in queued_application_ids or aid in running_application_ids:
-        return False
-    queued_application_ids.add(aid)
-    background.add_task(run_application, aid)
+def queue_application_batch(
+    application_ids: list[str],
+    batch_id: str,
+    background: BackgroundTasks,
+) -> bool:
+    for aid in application_ids:
+        if aid in queued_application_ids or aid in running_application_ids:
+            return False
+    queued_application_ids.update(application_ids)
+    background.add_task(process_application_batch, application_ids, batch_id)
     return True
+
+
+async def process_application_batch(
+    application_ids: list[str],
+    batch_id: str,
+) -> None:
+    pause_statuses = {
+        "Waiting for manual consent",
+        "Waiting for manual login",
+        "Opened for manual entry",
+        "Requires manual intervention",
+    }
+    completed = 0
+    failed = 0
+    for aid in application_ids:
+        if aid not in queued_application_ids:
+            continue
+        await run_application(aid)
+        application = await db.applications.find_one(
+            {"application_id": aid},
+            {"application_status": 1},
+        )
+        status = (application or {}).get("application_status") or "Failed"
+        if status in pause_statuses:
+            await db.batches.update_one(
+                {"batch_id": batch_id},
+                {"$set": {
+                    "overall_status": "Waiting for candidate",
+                    "completed_applications": completed,
+                    "failed_applications": failed,
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            break
+        if status == "Failed":
+            failed += 1
+            continue
+        completed += 1
+    else:
+        await db.batches.update_one(
+            {"batch_id": batch_id},
+            {"$set": {
+                "overall_status": "Completed",
+                "completed_applications": completed,
+                "failed_applications": failed,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+        )
 
 
 async def run_application(aid:str):
@@ -1225,7 +1276,22 @@ async def run_application(aid:str):
 async def _run_application(aid:str):
     a=await db.applications.find_one({"application_id":aid})
     if not a: return
-    await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Opening application page","updated_at":datetime.now(timezone.utc)}})
+
+    async def set_application_status(status: str, **updates):
+        values = {
+            "application_status": status,
+            "updated_at": datetime.now(timezone.utc),
+            **updates,
+        }
+        await db.applications.update_one(
+            {
+                "application_id": aid,
+                "application_status": {"$nin": ["Submitted", "Cancelled"]},
+            },
+            {"$set": values},
+        )
+
+    await set_application_status("Navigating")
     playwright = None
     browser = None
     keep_browser_open = False
@@ -1272,13 +1338,20 @@ async def _run_application(aid:str):
                 raise RuntimeError("The supporting candidate DOCX could not be found.")
             if cached_supporting:
                 supporting_text = cached_supporting.get("extracted_text") or ""
-                supporting_profile_data = cached_supporting.get("parsed_profile") or {}
+                supporting_profile_data = supporting_profile_from_text(supporting_text)
+                supporting_profile_data.update(cached_supporting.get("parsed_profile") or {})
             elif supporting_document:
                 supporting_text = supporting_document.get("extracted_text") or ""
-                supporting_profile_data = (
-                    supporting_document.get("parsed_profile")
-                    or supporting_profile_from_text(supporting_text)
+                supporting_profile_data = supporting_profile_from_text(supporting_text)
+                supporting_profile_data.update(
+                    supporting_document.get("parsed_profile") or {}
                 )
+            if supporting_text:
+                parsed_from_text = supporting_profile_from_text(supporting_text)
+                if parsed_from_text:
+                    for key, value in parsed_from_text.items():
+                        if value not in (None, ""):
+                            supporting_profile_data[key] = value
         candidate_source_text = "RESUME:\n" + resume_text
         if supporting_text:
             candidate_source_text += "\n\nSUPPORTING CANDIDATE DOCX:\n" + supporting_text
@@ -1301,10 +1374,10 @@ async def _run_application(aid:str):
                 supporting_profile_data.get("email")
                 or ""
             ).strip()
-            supporting_password = str(
-                supporting_profile_data.get("portal_password")
-                or ""
-            ).strip()
+            supporting_password = extract_portal_password(
+                supporting_profile_data,
+                supporting_text,
+            )
             candidate_email = str(
                 candidate.get("email")
                 or candidate.get("normalized_email")
@@ -1317,8 +1390,37 @@ async def _run_application(aid:str):
             if supporting_password:
                 resume_profile["portal_password"] = supporting_password
 
+        authorized_password = extract_portal_password(
+            resume_profile,
+            candidate_source_text,
+        )
+        if not authorized_password:
+            stored_password = extract_portal_password(
+                supporting_profile_data,
+                supporting_text,
+            )
+            if stored_password:
+                authorized_password = stored_password
+                resume_profile["portal_password"] = stored_password
+        if not authorized_password:
+            await set_application_status(
+                "Opened for manual entry",
+                error_details=(
+                    "No authorized password was found in the supporting DOCX. "
+                    "Add the explicitly labeled password and start a new attempt."
+                ),
+            )
+            return
+
+        model_safe_candidate_source_text = candidate_source_text
+        if authorized_password:
+            model_safe_candidate_source_text = model_safe_candidate_source_text.replace(
+                authorized_password,
+                "[REDACTED]",
+            )
+
         logger.info(
-            "Application %s supporting document source=%s cache=%s password_present=%s",
+            "Application %s supporting document source=%s cache=%s password_present=%s password_format=%s",
             aid,
             a.get("supporting_document_id") or "none",
             bool(cached_supporting),
@@ -1326,6 +1428,7 @@ async def _run_application(aid:str):
                 supporting_profile_data.get("portal_password")
                 or resume_profile.get("portal_password")
             ),
+            "labeled_q56" if "q56" in supporting_text.casefold() else "none",
         )
 
         playwright = await async_playwright().start()
@@ -1354,6 +1457,13 @@ async def _run_application(aid:str):
                 error,
             )
             await page.wait_for_timeout(500)
+        if page.is_closed():
+            raise RuntimeError("The Playwright page closed before the job page loaded.")
+        await set_application_status(
+            "Page loaded",
+            final_url=page.url,
+            page_title=await page.title(),
+        )
         if await has_navigation_error(page):
             raise RuntimeError(
                 "The job URL host could not be resolved. Check the URL and DNS."
@@ -1365,29 +1475,21 @@ async def _run_application(aid:str):
         try:
             visible_text = await page.locator("body").inner_text(timeout=1500)
             if re.search(r"\b0\s+jobs?\b", visible_text, re.I):
-                await db.applications.update_one(
-                    {"application_id": aid},
-                    {"$set": {
-                        "application_status": "Failed",
-                        "error_details": "The job URL resolved to a search page with 0 jobs. The job may be closed or expired.",
-                        "updated_at": datetime.now(timezone.utc),
-                    }},
+                await set_application_status(
+                    "Failed",
+                    error_details="The job URL resolved to a search page with 0 jobs. The job may be closed or expired.",
                 )
                 return
         except PlaywrightError:
             pass
 
         async def mark_page_closed(stage: str):
-            await db.applications.update_one(
-                {"application_id": aid},
-                {"$set": {
-                    "application_status": "Opened for manual entry",
-                    "error_details": (
-                        f"The Playwright page was closed during {stage}. "
-                        "Start a new attempt to continue; no credentials were stored."
-                    ),
-                    "updated_at": datetime.now(timezone.utc),
-                }},
+            await set_application_status(
+                "Opened for manual entry",
+                error_details=(
+                    f"The Playwright page was closed during {stage}. "
+                    "Start a new attempt to continue; no credentials were stored."
+                ),
             )
 
         async def wait_for_manual_cookie_consent(current_page: Page) -> bool:
@@ -1408,17 +1510,13 @@ async def _run_application(aid:str):
                 if not await has_cookie_consent_banner(current_page):
                     return not current_page.is_closed()
 
-            await db.applications.update_one(
-                {"application_id": aid},
-                {"$set": {
-                    "application_status": "Waiting for manual consent",
-                    "error_details": (
-                        "Automatic cookie consent was unavailable or blocked. "
-                        "Choose an option in the Playwright window. "
-                        "Automation will continue when the cookie banner closes."
-                    ),
-                    "updated_at": datetime.now(timezone.utc),
-                }},
+            await set_application_status(
+                "Waiting for manual consent",
+                error_details=(
+                    "Automatic cookie consent was unavailable or blocked. "
+                    "Choose an option in the Playwright window. "
+                    "Automation will continue when the cookie banner closes."
+                ),
             )
             if not current_page.is_closed():
                 await current_page.bring_to_front()
@@ -1429,28 +1527,16 @@ async def _run_application(aid:str):
 
         async def open_application_page(current_page: Page) -> Page | None:
             controller_profile = dict(resume_profile)
-            portal_host = (urlparse(current_page.url).hostname or "").lower().rstrip(".")
-            portal_credential = await db.get_portal_credential(
-                a["candidate_id"],
-                portal_host,
-            )
-            if portal_credential:
-                controller_profile["portal_password"] = decrypt_password(
-                    portal_credential["password_encrypted"]
-                )
-            else:
-                controller_profile["portal_password"] = (
-                    extract_portal_password(resume_profile, candidate_source_text)
-                    or default_password(
-                        str(resume_profile.get("first_name") or "")
-                    )
-                )
+            controller_profile.pop("portal_password", None)
+            controller_profile.pop("account_password", None)
+            controller_profile.pop("login_password", None)
+            controller_profile.pop("password", None)
             try:
                 opened_page = await open_application_form(
                     current_page,
                     resume_path=str(resume_path),
                     profile=controller_profile,
-                    resume_text=candidate_source_text,
+                    resume_text=model_safe_candidate_source_text,
                 )
             except PlaywrightError:
                 if current_page.is_closed():
@@ -1551,18 +1637,20 @@ async def _run_application(aid:str):
         async def wait_for_login_with_otp(current_page: Page) -> bool:
             otp_attempted = False
             signup_stage_fingerprints: set[str] = set()
+            try:
+                await fill_generic_registration_fields(
+                    current_page,
+                    str(resume_profile.get("email") or "").strip(),
+                    authorized_password,
+                    str(resume_profile.get("full_name") or "").strip(),
+                    str(resume_profile.get("date_of_birth") or "").strip(),
+                )
+            except PlaywrightError:
+                if current_page.is_closed():
+                    return False
+                raise
             while not current_page.is_closed():
                 try:
-                    await fill_generic_registration_fields(
-                        current_page,
-                        str(resume_profile.get("email") or "").strip(),
-                        (
-                            extract_portal_password(resume_profile, candidate_source_text)
-                            or default_password(str(resume_profile.get("first_name") or ""))
-                        ),
-                        str(resume_profile.get("full_name") or "").strip(),
-                        str(resume_profile.get("date_of_birth") or "").strip(),
-                    )
                     signup_step_visible = bool(
                         await current_page.locator(
                             '#sl-email-step:visible, #sl-signup-step:visible, '
@@ -1679,13 +1767,9 @@ async def _run_application(aid:str):
                                     "field_mismatch",
                                     datetime.now(timezone.utc),
                                 )
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Completing login automatically",
-                            "error_details": manual_message,
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
+                    await set_application_status(
+                        "Completing login automatically",
+                        error_details=manual_message,
                     )
                     await current_page.bring_to_front()
                 try:
@@ -1702,19 +1786,20 @@ async def _run_application(aid:str):
         if opened_page is None:
             return
         page = opened_page
+        await set_application_status(
+            "Application started",
+            final_url=page.url,
+            page_title=await page.title(),
+        )
         captcha_present = await has_captcha_challenge(page)
         if await has_automation_challenge(page):
-            await db.applications.update_one(
-                {"application_id": aid},
-                {"$set": {
-                    "application_status": "Opened for manual entry",
-                    "error_details": (
-                        "The portal displayed a Cloudflare or automated-browser security "
-                        "challenge. Complete the verification manually; no credentials "
-                        "were submitted."
-                    ),
-                    "updated_at": datetime.now(timezone.utc),
-                }},
+            await set_application_status(
+                "Opened for manual entry",
+                error_details=(
+                    "The portal displayed a Cloudflare or automated-browser security "
+                    "challenge. Complete the verification manually; no credentials "
+                    "were submitted."
+                ),
             )
             browser_sessions[aid] = (playwright, browser, page)
             keep_browser_open = True
@@ -1753,37 +1838,61 @@ async def _run_application(aid:str):
             if not manual_login_required:
                 return True, current_fields
 
+            login_error_seen = await has_login_failure(current_page)
+            if login_error_seen:
+                await set_application_status(
+                    "Waiting for manual login",
+                    error_details=(
+                        "The portal reported invalid email/password. "
+                        "Review the credentials in the open Playwright window and "
+                        "complete the login manually."
+                    ),
+                )
+
+            user_had_manual_auth_control = False
+            try:
+                user_had_manual_auth_control = await current_page.evaluate(
+                    """() => {
+                      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+                      return [...document.querySelectorAll(
+                        'input, textarea, select, button, [role="button"]'
+                      )].filter(visible).some(el =>
+                        /sign in|log in|register|sign up|create account|start application|forgot password/i.test(
+                          (el.innerText || el.value || el.getAttribute('aria-label') || el.name || el.id || '').replace(/\\s+/g, ' ').trim()
+                        )
+                      );
+                    }"""
+                )
+            except PlaywrightError:
+                user_had_manual_auth_control = False
+
             portal_host = (urlparse(current_page.url).hostname or "").lower().rstrip(".")
-            portal_credential = await db.get_portal_credential(
-                a["candidate_id"],
-                portal_host,
-            )
-            email = (
-                (portal_credential or {}).get("email")
-                or str(resume_profile.get("email") or "").strip()
-            )
-            if portal_credential:
-                password = decrypt_password(portal_credential["password_encrypted"])
-            else:
-                password = (
-                    extract_portal_password(resume_profile, candidate_source_text)
-                    or default_password(str(resume_profile.get("first_name") or ""))
-                )
-            password_source = (
-                "portal_credentials"
-                if portal_credential
-                else (
-                    "supporting_document"
-                    if extract_portal_password(resume_profile, candidate_source_text)
-                    else "generated_fallback"
-                )
-            )
+            email = str(resume_profile.get("email") or "").strip()
+            password = authorized_password
+            password_source = "supporting_document"
             logger.info(
                 "Portal credential prepared for application=%s host=%s source=%s",
                 aid,
                 portal_host,
                 password_source,
             )
+
+            try:
+                auth_fields = await inspect(current_page)
+                if has_application_fields(auth_fields):
+                    await fill_safe(
+                        current_page,
+                        auth_fields,
+                        model_safe_candidate_source_text,
+                        resume_profile,
+                        resume_path=str(resume_path),
+                    )
+            except PlaywrightError as error:
+                logger.warning(
+                    "Could not prefill the authentication/profile form for application %s (%s)",
+                    aid,
+                    type(error).__name__,
+                )
 
             email_filled, password_filled = await fill_portal_credentials(
                 current_page,
@@ -1804,22 +1913,28 @@ async def _run_application(aid:str):
                 await click_authentication_submit(current_page, registration=False)
                 await current_page.wait_for_timeout(750)
 
+                if await has_authentication_gate(current_page):
+                    await set_application_status(
+                        "Waiting for manual login",
+                        error_details=(
+                            "Credentials were submitted, but the portal remained on an "
+                            "authentication page. Complete the login/signup step manually "
+                            "and automation will resume."
+                        ),
+                    )
+
                 if (
                     not current_page.is_closed()
                     and await has_authentication_gate(current_page)
                     and await has_login_failure(current_page)
                 ):
                     signup_attempted = True
-                    await db.applications.update_one(
-                        {"application_id": aid},
-                        {"$set": {
-                            "application_status": "Trying account registration",
-                            "error_details": (
-                                "The login failed. The portal signup flow is being tried "
-                                "automatically with the saved password."
-                            ),
-                            "updated_at": datetime.now(timezone.utc),
-                        }},
+                    await set_application_status(
+                        "Trying account registration",
+                        error_details=(
+                            "The login failed. The portal signup flow is being tried "
+                            "automatically with the saved password."
+                        ),
                     )
                     if await click_account_creation_action(current_page):
                         await fill_portal_credentials(
@@ -1827,11 +1942,57 @@ async def _run_application(aid:str):
                             email,
                             password,
                         )
+                        try:
+                            registration_fields = await inspect(current_page)
+                            if has_application_fields(registration_fields):
+                                await fill_safe(
+                                    current_page,
+                                    registration_fields,
+                                    model_safe_candidate_source_text,
+                                    resume_profile,
+                                    resume_path=str(resume_path),
+                                )
+                        except PlaywrightError as error:
+                            logger.warning(
+                                "Could not prefill the registration form for application %s (%s)",
+                                aid,
+                                type(error).__name__,
+                            )
                         await click_authentication_submit(
                             current_page,
                             registration=True,
                         )
                         await current_page.wait_for_timeout(1500)
+                    if await has_account_exists_message(current_page):
+                        await set_application_status(
+                            "Recovering password",
+                            error_details=(
+                                "The account already exists. Starting password recovery "
+                                "instead of creating another account."
+                            ),
+                        )
+                        if await click_forgot_password_action(current_page):
+                            await fill_portal_credentials(
+                                current_page,
+                                email,
+                                password,
+                            )
+
+                    if await has_account_exists_message(current_page):
+                        await set_application_status(
+                            "Recovering password",
+                            error_details=(
+                                "The account already exists. Returning to login and "
+                                "starting password recovery."
+                            ),
+                        )
+                        recovered = await click_forgot_password_action(current_page)
+                        if recovered:
+                            await fill_portal_credentials(
+                                current_page,
+                                email,
+                                password,
+                            )
 
                 if not current_page.is_closed() and await has_authentication_gate(current_page):
                     if not signup_attempted and await click_account_creation_action(current_page):
@@ -1842,6 +2003,22 @@ async def _run_application(aid:str):
                             str(resume_profile.get("full_name") or "").strip(),
                             str(resume_profile.get("date_of_birth") or "").strip(),
                         )
+                        try:
+                            registration_fields = await inspect(current_page)
+                            if has_application_fields(registration_fields):
+                                await fill_safe(
+                                    current_page,
+                                    registration_fields,
+                                    model_safe_candidate_source_text,
+                                    resume_profile,
+                                    resume_path=str(resume_path),
+                                )
+                        except PlaywrightError as error:
+                            logger.warning(
+                                "Could not fill the registration form for application %s (%s)",
+                                aid,
+                                type(error).__name__,
+                            )
                         await click_authentication_submit(
                             current_page,
                             registration=True,
@@ -1854,38 +2031,124 @@ async def _run_application(aid:str):
                         portal_host,
                         email,
                         encrypt_password(password),
-                        (
-                            signup_attempted
-                            and not await has_authentication_gate(current_page)
-                        )
-                        or bool((portal_credential or {}).get("account_created")),
+                        signup_attempted
+                        and not await has_authentication_gate(current_page),
                     )
             if await has_authentication_gate(current_page):
-                await db.applications.update_one(
-                    {"application_id": aid},
-                    {"$set": {
-                        "application_status": "Completing login automatically",
-                        "error_details": (
-                            "Credentials were submitted automatically. "
-                            "The portal login and optional Gmail OTP are being checked."
-                        ),
-                        "updated_at": datetime.now(timezone.utc),
-                    }},
+                await set_application_status(
+                    "Completing login automatically",
+                    error_details=(
+                        "Credentials were submitted automatically. "
+                        "The portal login and optional Gmail OTP is being checked."
+                    ),
                 )
             await current_page.bring_to_front()
-            if not await wait_for_login_with_otp(current_page):
-                await db.applications.update_one(
-                    {"application_id": aid},
-                    {"$set": {
-                        "application_status": "Opened for manual entry",
-                        "error_details": (
-                            "The Playwright page was closed before sign-in completed. "
-                            "Start a new attempt to continue; no credentials were stored."
+            manual_login_state = await has_authentication_gate(current_page)
+            if manual_login_state:
+                await set_application_status(
+                    "Waiting for manual login",
+                    error_details=(
+                        "The portal still requires manual login/signup or verification. "
+                        "Complete it in the Playwright window; automation will continue "
+                        "after authentication."
+                    ),
+                )
+                browser_sessions[aid] = (playwright, browser, current_page)
+                keep_browser_open = True
+                manual_auth_completed = False
+                while (
+                    not current_page.is_closed()
+                    and await has_authentication_gate(current_page)
+                ):
+                    try:
+                        user_had_manual_auth_control = await current_page.evaluate(
+                            """() => {
+                              const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+                              return [...document.querySelectorAll(
+                                'input, textarea, select, button, [role="button"]'
+                              )].filter(visible).some(el =>
+                                /sign in|log in|register|sign up|create account|start application|forgot password/i.test(
+                                  (el.innerText || el.value || el.getAttribute('aria-label') || el.name || el.id || '').replace(/\\s+/g, ' ').trim()
+                                )
+                              );
+                            }"""
+                        ) or user_had_manual_auth_control
+                    except PlaywrightError:
+                        pass
+                    await current_page.wait_for_timeout(1000)
+                manual_auth_completed = (
+                    not current_page.is_closed()
+                    and not await has_authentication_gate(current_page)
+                )
+                if not manual_auth_completed:
+                    await set_application_status(
+                        "Waiting for manual login",
+                        error_details=(
+                            "Manual authentication is still open. The Playwright page "
+                            "has not closed and can accept user input; complete the "
+                            "visible login/signup step in that browser window."
                         ),
-                        "updated_at": datetime.now(timezone.utc),
-                    }},
+                    )
+                    keep_browser_open = True
+                    return False, []
+                if await has_login_failure(current_page):
+                    await set_application_status(
+                        "Waiting for manual login",
+                        error_details=(
+                            "The portal still reports invalid email/password. "
+                            "Authentication was not completed."
+                        ),
+                    )
+                    browser_sessions[aid] = (playwright, browser, current_page)
+                    keep_browser_open = True
+                    return False, []
+                browser_sessions.pop(aid, None)
+                await set_application_status(
+                    "Authentication completed",
+                    error_details=(
+                        "Manual login/signup was completed. Continuing application "
+                        "processing from the authenticated page."
+                    ),
+                )
+                keep_browser_open = False
+            else:
+                if await has_login_failure(current_page):
+                    await set_application_status(
+                        "Waiting for manual login",
+                        error_details=(
+                            "The portal reports invalid email/password. "
+                            "Authentication was not completed."
+                        ),
+                    )
+                    browser_sessions[aid] = (playwright, browser, current_page)
+                    keep_browser_open = True
+                    return False, []
+            await set_application_status(
+                "Matching application fields with AI",
+                error_details="Authentication completed; resuming application-field automation.",
+            )
+            if not await wait_for_login_with_otp(current_page):
+                await set_application_status(
+                    "Opened for manual entry",
+                    error_details=(
+                        "The Playwright page was closed before sign-in completed. "
+                        "Start a new attempt to continue; no credentials were stored."
+                    ),
                 )
                 return False, []
+            if await has_login_failure(current_page):
+                await set_application_status(
+                    "Waiting for manual login",
+                    error_details="Authentication failed. Correct the login and retry manually.",
+                )
+                browser_sessions[aid] = (playwright, browser, current_page)
+                keep_browser_open = True
+                return False, []
+            if not await has_authentication_gate(current_page):
+                await set_application_status(
+                    "Authentication completed",
+                    error_details="Authenticated page detected; continuing application processing.",
+                )
             if current_page.url.rstrip("/") != a["job_url"].rstrip("/"):
                 try:
                     await current_page.goto(
@@ -1923,13 +2186,11 @@ async def _run_application(aid:str):
                 return
             if not has_application_fields(fields):
                 fields =                 await wait_for_application_fields(page, timeout_ms=6000)
-        await db.applications.update_one(
-            {"application_id":aid},
-            {"$set":{
-                "application_status":"Matching application fields with AI",
-                "updated_at":datetime.now(timezone.utc),
-            }},
+        await set_application_status(
+            "Form analysis",
+            field_count=len(fields),
         )
+        await set_application_status("Filling form")
         advanced_pages = 0
         try:
             filled = []
@@ -1940,7 +2201,7 @@ async def _run_application(aid:str):
                 page_filled = await fill_safe(
                     page,
                     fields,
-                    candidate_source_text,
+                    model_safe_candidate_source_text,
                     resume_profile,
                     resume_path=str(resume_path),
                 )
@@ -1961,6 +2222,11 @@ async def _run_application(aid:str):
             filled = []
             llm_message = f" OpenAI unavailable: {error}"
         await page.bring_to_front()
+        await set_application_status(
+            "Verifying",
+            filled_field_count=len(filled),
+            field_count=len(fields),
+        )
         status = "Opened for manual entry" if captcha_present else (
             "Ready for review" if filled else "Opened for manual entry"
         )
@@ -1987,17 +2253,13 @@ async def _run_application(aid:str):
                 f"Found {len(fields)} fields, but none had a verified resume match. "
                 f"Complete the remaining fields manually; nothing was submitted.{llm_message}"
             )
-        await db.applications.update_one(
-            {"application_id": aid},
-            {"$set": {
-                "portal_type": detect(page.url),
-                "application_status": status,
-                "filled_field_count": len(filled),
-                "field_count": len(fields),
-                "filled_field_labels": [item["label"] for item in filled],
-                "error_details": details,
-                "updated_at": datetime.now(timezone.utc),
-            }},
+        await set_application_status(
+            status,
+            portal_type=detect(page.url),
+            filled_field_count=len(filled),
+            field_count=len(fields),
+            filled_field_labels=[item["label"] for item in filled],
+            error_details=details,
         )
         browser_sessions[aid] = (playwright, browser, page)
 
@@ -2011,7 +2273,7 @@ async def _run_application(aid:str):
         keep_browser_open = True
     except Exception as e:
         logger.exception("Could not open or fill application %s", aid)
-        await db.applications.update_one({"application_id":aid},{"$set":{"application_status":"Failed","error_details":str(e),"updated_at":datetime.now(timezone.utc)}})
+        await set_application_status("Failed", error_details=str(e))
     finally:
         if not keep_browser_open:
             if browser and browser.is_connected():
@@ -2066,8 +2328,6 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
             owner,
             aid,
         )
-        queue_application(aid,background)
-
     await db.batches.insert_one({
         "batch_id":bid,
         "candidate_id":owner,
@@ -2078,6 +2338,7 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
         "overall_status":"Processing",
         "created_at":now,
     })
+    queue_application_batch(ids, bid, background)
     return {
         "batch_id":bid,
         "application_ids":ids,

@@ -9,6 +9,7 @@ from backend.browser.fill import (
     _select_option_match,
     _fill_verified_radio_answers,
     _fill_verified_checkbox_answers,
+    _safe_input_value,
 )
 
 from playwright.async_api import async_playwright
@@ -625,6 +626,136 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                 await fill_safe(page, fields, "", profile)
 
             self.assertEqual(await page.locator("#salary").input_value(), "10")
+            await browser.close()
+
+    async def test_registration_profile_fields_use_candidate_profile(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>First Name*<input id="firstName"></label>
+                   <label>Last Name*<input id="lastName"></label>
+                   <label>Country/Region Code*<select id="phoneCode">
+                       <option value="">Select</option>
+                       <option value="IN">India (+91)</option>
+                   </select></label>
+                   <label>Phone Number*<input id="phone" type="tel"></label>
+                   <label>Country/Region of Residence*<select id="residence">
+                       <option value="">Select</option>
+                       <option value="IN">India</option>
+                   </select></label>
+                   <label>Date of Birth*<input id="dob" type="date"></label>"""
+            )
+            fields = await inspect(page)
+            profile = {
+                "first_name": "Akhila",
+                "last_name": "Sistla",
+                "phone": "+91 9030228941",
+                "location": "Hyderabad, India",
+                "country": "India",
+                "date_of_birth": "03/06/1998",
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(await page.locator("#firstName").input_value(), "Akhila")
+            self.assertEqual(await page.locator("#lastName").input_value(), "Sistla")
+            self.assertEqual(await page.locator("#phone").input_value(), "9030228941")
+            self.assertEqual(await page.locator("#phoneCode").input_value(), "IN")
+            self.assertEqual(await page.locator("#residence").input_value(), "IN")
+            self.assertEqual(await page.locator("#dob").input_value(), "1998-06-03")
+            await browser.close()
+
+    async def test_country_of_residence_uses_residence_not_current_location(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>Country/Region of Residence*
+                       <select id="residence">
+                           <option value="">Select</option>
+                           <option value="US">United States</option>
+                           <option value="IN">India</option>
+                       </select>
+                   </label>"""
+            )
+            fields = await inspect(page)
+            profile = {
+                "location": "Hyderabad, India",
+                "country": "United States",
+                "country_of_residence": "United States",
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(await page.locator("#residence").input_value(), "US")
+            await browser.close()
+
+    async def test_password_is_not_sent_to_field_mapping(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                '<label>Email<input id="email" type="email"></label>'
+            )
+            fields = await inspect(page)
+            profile = {
+                "email": "candidate@example.com",
+                "portal_password": "SecretPass123!",
+            }
+            text_mapping = AsyncMock(return_value={})
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=text_mapping,
+                ),
+            ):
+                await fill_safe(page, fields, "Password: SecretPass123!", profile)
+
+            mapped_profile = text_mapping.await_args.args[2]
+            self.assertNotIn("portal_password", mapped_profile)
+            self.assertNotIn("SecretPass123!", text_mapping.await_args.args[1])
+            await browser.close()
+
+    async def test_non_form_custom_dropdown_does_not_get_input_value(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<input id="name" value="">
+                   <div id="custom" role="combobox">Select</div>
+                   <input id="email">"""
+            )
+            fields = await inspect(page)
+            custom = next(field for field in fields if field.get("kind") == "custom_dropdown")
+
+            self.assertEqual(await _safe_input_value(page.locator("#custom")), "")
+            self.assertEqual(custom["index"], 1)
             await browser.close()
 
     async def test_notice_period_radio_uses_group_question_context(self):

@@ -33,6 +33,10 @@ SECTION_HEADINGS = {
 SECTION_HEADING_NAMES = sorted(SECTION_HEADINGS, key=len, reverse=True)
 
 
+def _clean_password_value(value: str) -> str:
+    return value.rstrip("\r\n").rstrip("|")
+
+
 def extract(path: Path) -> str:
     if path.suffix.lower()==".pdf": return "\n".join(p.extract_text() or "" for p in PdfReader(path).pages)
     if path.suffix.lower()==".docx":
@@ -224,16 +228,28 @@ def supporting_profile(text: str) -> dict:
         parsed["date_of_birth"] = dob_match.group(1).strip()
 
     password_match = re.search(
-        r"(?im)^"
-        r"\s*(?:q\d+[\.\)]\s*)?"
+        r"(?im)"
+        r"^\s*(?:q\d+[\.\)]\s*)?"
         r"(?:portal|job\s*(?:portal|application)?|account|login|candidate)?"
         r"\s*(?:password|passwd|passcode)"
-        r"\s*(?:[:=\-|]|\bis\b)"
-        r"\s*(.+?)\s*$",
+        r"\s*(?:[:=\-|]|\bis\b)?"
+        r"[^\S\r\n]*"
+        r"([^\r\n]*)$",
         text,
     )
     if password_match:
-        password_value = password_match.group(1).strip().strip("|")
+        password_value = _clean_password_value(password_match.group(1))
+        if not password_value:
+            remaining = text[password_match.end():]
+            for raw_line in remaining.splitlines():
+                candidate = raw_line.strip()
+                if not candidate:
+                    continue
+                if re.match(r"^q\d+[.\)]", candidate, re.I):
+                    break
+                candidate = re.sub(r"^A[.:]\s*", "", candidate, flags=re.I)
+                password_value = _clean_password_value(candidate)
+                break
         if (
             password_value
             and len(password_value) <= 1024
@@ -251,11 +267,11 @@ def supporting_profile(text: str) -> dict:
         r"(?:what\s+is\s+(?:the\s+)?)?"
         r"(?:portal|job\s*(?:portal|application)?|account|login|candidate)?"
         r"\s*(?:password|passwd)\s*\?"
-        r"\s*(?:a\.\s*)?([^\n\r]+)",
+        r"\s*(?:a\.\s*)?([^\n\r]*)",
         text,
     )
     if qa_password_match and "portal_password" not in parsed:
-        password_value = qa_password_match.group(1).strip()
+        password_value = _clean_password_value(qa_password_match.group(1))
         if password_value and not re.search(
             r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
             password_value,
@@ -328,6 +344,13 @@ def supporting_profile(text: str) -> dict:
         "how_did_you_hear_about_this_job": "how_did_you_hear",
         "have_you_previously_worked_for_this_company_or_its_group": "previous_employee",
         "what_is_your_nationality": "country",
+        "what_is_your_country": "country",
+        "country_of_residence": "country",
+        "country_region_of_residence": "country",
+        "country_region": "country",
+        "residence_country": "country",
+        "residing_country": "country",
+        "current_country": "country",
         "what_is_your_date_of_birth_dd_mm_yyyy": "date_of_birth",
         "date_of_birth": "date_of_birth",
         "dob": "date_of_birth",
@@ -397,7 +420,17 @@ def supporting_profile(text: str) -> dict:
         "race_ethnicity": parsed.get("what_is_your_race_ethnicity") or parsed.get("race_ethnicity"),
         "how_did_you_hear": parsed.get("how_did_you_hear_about_this_job") or parsed.get("how_did_you_hear"),
         "previous_employee": parsed.get("have_you_previously_worked_for_this_company_or_its_group") or parsed.get("previous_employee"),
-        "country": parsed.get("what_is_your_nationality") or parsed.get("country"),
+        "country": (
+            parsed.get("what_is_your_country")
+            or parsed.get("country_of_residence")
+            or parsed.get("country_region_of_residence")
+            or parsed.get("country_region")
+            or parsed.get("residence_country")
+            or parsed.get("residing_country")
+            or parsed.get("current_country")
+            or parsed.get("what_is_your_nationality")
+            or parsed.get("country")
+        ),
     }
     parsed.update({
         key: value
@@ -415,7 +448,7 @@ def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
         except Exception:
             profile_data = {}
     for key in ("portal_password", "account_password", "login_password", "password"):
-        value = str((profile_data or {}).get(key) or "").strip()
+        value = _clean_password_value(str((profile_data or {}).get(key) or ""))
         if value and not re.search(
             r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
             value,
@@ -425,7 +458,7 @@ def extract_portal_password(profile_data: dict, text: str = "") -> str | None:
 
     parsed = supporting_profile(text)
     for key in ("portal_password", "account_password", "login_password", "password"):
-        value = str(parsed.get(key) or "").strip()
+        value = _clean_password_value(str(parsed.get(key) or ""))
         if value and not re.search(
             r"\b(?:fill in|not provided|unknown|n/?a|none|leave blank)\b",
             value,

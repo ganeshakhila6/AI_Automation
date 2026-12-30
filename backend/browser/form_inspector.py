@@ -95,7 +95,7 @@ async def inspect(page: Page) -> list[dict]:
     return await page.locator(selector).evaluate_all(
         "els => els.map((e,i) => ({"
         "index:i, tag:e.tagName.toLowerCase(), type:e.type||'', "
-        "name:e.name||'', placeholder:e.placeholder||'', "
+        "name:e.name||'', id:e.id||'', placeholder:e.placeholder||'', "
         "pattern:e.getAttribute('pattern')||'', maxlength:e.maxLength>0?e.maxLength:null, "
         "autocomplete:e.getAttribute('autocomplete')||'', "
         "context:(() => {const ids=(e.getAttribute('aria-describedby')||'').split(/\\s+/);"
@@ -568,8 +568,7 @@ async def fill_portal_credentials(
         'input[type="password"]:visible'
     )
     count = await password_inputs.count()
-    password_indexes = list(range(count))
-    for index in password_indexes:
+    for index in range(count):
         locator = password_inputs.nth(index)
         try:
             await locator.fill(password)
@@ -775,12 +774,56 @@ async def has_login_failure(page: Page) -> bool:
     ))
 
 
+async def has_account_exists_message(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    try:
+        text = await page.locator("body").inner_text(timeout=1500)
+    except PlaywrightError:
+        return False
+    return bool(re.search(
+        r"\b(?:account|user|email).*(?:already (?:exists|registered)|"
+        r"(?:exists|registered) already)|"
+        r"(?:already (?:exists|registered)|already have an account)",
+        text,
+        re.I,
+    ))
+
+
+async def click_forgot_password_action(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    pattern = re.compile(
+        r"\b(?:forgot (?:your )?password|reset password|password reset|"
+        r"trouble signing in)\b",
+        re.I,
+    )
+    for role in ("link", "button"):
+        locator = page.get_by_role(role, name=pattern)
+        if await locator.count():
+            try:
+                await locator.first.click(timeout=5000)
+                await page.wait_for_timeout(1000)
+                return True
+            except PlaywrightError:
+                continue
+    locator = page.locator("a, button").filter(has_text=pattern)
+    if await locator.count():
+        try:
+            await locator.first.click(timeout=5000)
+            await page.wait_for_timeout(1000)
+            return True
+        except PlaywrightError:
+            pass
+    return False
+
+
 async def click_account_creation_action(page: Page) -> bool:
     if page.is_closed():
         return False
     pattern = re.compile(
         r"\b(?:create (?:an? )?account|sign up|signup|register|join (?:now|free)|"
-        r"new (?:user|account)|i don.t have an account)\b",
+        r"new (?:user|account)|i don.t have an account|start application)\b",
         re.I,
     )
     for role in ("button", "link"):
@@ -792,6 +835,16 @@ async def click_account_creation_action(page: Page) -> bool:
                 return True
             except PlaywrightError:
                 continue
+    text_locator = page.locator(
+        'a, button, [role="button"]'
+    ).filter(has_text=re.compile(pattern))
+    if await text_locator.count():
+        try:
+            await text_locator.first.click(timeout=5000)
+            await page.wait_for_timeout(1000)
+            return True
+        except PlaywrightError:
+            pass
     return False
 
 
@@ -1265,6 +1318,33 @@ async def open_application_form(
             await page.wait_for_timeout(250)
     except PlaywrightError:
         pass
+
+    apply_dropdown = page.locator(
+        'button[data-toggle="dropdown"][aria-haspopup="true"]'
+    ).filter(has_text=re.compile(r"^apply now$", re.I))
+    if await apply_dropdown.count():
+        try:
+            await apply_dropdown.first.click(timeout=5000)
+            await page.wait_for_timeout(500)
+            option = page.get_by_role(
+                "menuitem",
+                name=re.compile(r"apply now|apply manually|start application", re.I),
+            )
+            if await option.count():
+                href = await option.first.get_attribute("href")
+                if href and href.startswith(("http://", "https://")):
+                    target_url = validate_job_url(href)
+                    await page.goto(
+                        target_url,
+                        wait_until="domcontentloaded",
+                        timeout=30000,
+                    )
+                    await page.wait_for_timeout(500)
+                else:
+                    await option.first.click(timeout=5000)
+                    await page.wait_for_timeout(1000)
+        except PlaywrightError:
+            pass
     if profile is not None:
         controller_result = await run_open_application_controller(
             page,
