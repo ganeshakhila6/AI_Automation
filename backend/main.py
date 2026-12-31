@@ -31,6 +31,8 @@ from backend.browser.form_inspector import (
     fill_portal_credentials,
     fill_signup_profile_fields,
     fill_generic_registration_fields,
+    fill_password_recovery_email,
+    submit_password_recovery,
     fill_one_time_code,
     has_account_exists_message,
     click_forgot_password_action,
@@ -85,6 +87,7 @@ logger = logging.getLogger(__name__)
 browser_sessions: dict[str, tuple[Playwright, Browser, Page]] = {}
 queued_application_ids: set[str] = set()
 running_application_ids: set[str] = set()
+batch_tasks: set[asyncio.Task] = set()
 MANUAL_SUBMISSION_STATUSES = {
     "Ready for review",
     "Opened for manual entry",
@@ -113,6 +116,7 @@ async def lifespan(app):
             await asyncio.to_thread(hash_password, settings.bootstrap_super_admin_password),
         )
     Path(settings.upload_dir).mkdir(parents=True, exist_ok=True)
+    await resume_waiting_application_batches()
     try:
         yield
     finally:
@@ -227,7 +231,13 @@ class StaffAccountIn(BaseModel):
     email: str
     name: str
     password: str
-    role: str = "employee"
+    role: str
+    team_leader_id: str | None = None
+
+
+class TeamLeaderAssignmentIn(BaseModel):
+    employee_id: str
+    team_leader_id: str
 
 class CandidateAssignmentIn(BaseModel):
     employee_id: str
@@ -245,11 +255,13 @@ async def health():
 async def session_login(body:SessionLogin,request:Request,response:Response):
     email = body.email.strip().casefold()
     login_role = (body.login_role or "").strip().casefold()
-    if login_role not in {"", "employee", "candidate"}:
-        raise HTTPException(422, "login_role must be employee or candidate")
+    if login_role not in {"", "employee", "candidate", "team_leader", "admin"}:
+        raise HTTPException(422, "login_role must be employee, team_leader, admin, or candidate")
     if secrets.compare_digest(email, DEMO_EMAIL):
         if login_role == "candidate":
             raise HTTPException(403, "Employee accounts cannot log in through the candidate portal")
+        if login_role == "admin":
+            raise HTTPException(403, "Administrator login required")
         require_local_demo_login(request)
         if not secrets.compare_digest(body.password.strip(), DEMO_PASSWORD):
             raise HTTPException(401, "Invalid email or password")
@@ -274,8 +286,15 @@ async def session_login(body:SessionLogin,request:Request,response:Response):
     role = account["role"]
     if login_role == "candidate" and role != "candidate":
         raise HTTPException(403, "Candidate login required")
-    if login_role == "employee" and role not in {"employee", "admin", "super_admin"}:
-        raise HTTPException(403, "Employee login required")
+    if login_role == "admin" and role not in {"admin", "super_admin"}:
+        raise HTTPException(403, "Administrator login required")
+    if login_role in {"employee", "team_leader"} and role not in {
+        "employee",
+        "team_leader",
+        "admin",
+        "super_admin",
+    }:
+        raise HTTPException(403, "Staff login required")
     token = secrets.token_urlsafe(32)
     await db.create_auth_session(
         hash_session_token(token),
@@ -718,8 +737,8 @@ async def admin_create_user(
             422,
             f"Password must be between {MIN_PASSWORD_LENGTH} and 1024 characters",
         )
-    if body.role not in {"employee", "admin"}:
-        raise HTTPException(422, "Role must be employee or admin")
+    if body.role not in {"employee", "team_leader", "admin"}:
+        raise HTTPException(422, "Role must be employee, team_leader, or admin")
     created = await db.create_staff_account(
         email,
         await asyncio.to_thread(hash_password, body.password),
@@ -735,6 +754,50 @@ async def admin_create_user(
     )
     return {"user_id": created["user_id"], "role": created["role"]}
 
+
+@app.post('/api/admin/team-leaders/assign')
+async def admin_assign_team_leader(
+    body: TeamLeaderAssignmentIn,
+    authorization: str | None = Header(None),
+):
+    principal = await current_principal(authorization)
+    if principal.get("role") not in {"admin", "super_admin"}:
+        raise HTTPException(403, "Admin access required")
+    if not await db.assign_team_leader(body.employee_id, body.team_leader_id):
+        raise HTTPException(404, "Employee or team leader was not found")
+    await db.write_audit_log(
+        principal["user_id"],
+        "employee.team_leader_assigned",
+        details={
+            "employee_id": body.employee_id,
+            "team_leader_id": body.team_leader_id,
+        },
+    )
+    return {"status": "assigned"}
+
+
+@app.get('/api/team-leader/dashboard')
+async def team_leader_dashboard(authorization: str | None = Header(None)):
+    principal = await current_principal(authorization)
+    if principal.get("role") != "team_leader":
+        raise HTTPException(403, "Team leader access required")
+    candidates = await db.list_team_leader_candidates(principal["user_id"])
+    applications = await db.list_team_leader_applications(principal["user_id"])
+    statuses = {}
+    for application in applications:
+        status = application.get("application_status") or "Unknown"
+        statuses[status] = statuses.get(status, 0) + 1
+    return {
+        "team_leader": {
+            "user_id": principal["user_id"],
+            "name": principal.get("name"),
+            "email": principal.get("email"),
+        },
+        "candidates": candidates,
+        "applications": applications,
+        "status_counts": statuses,
+    }
+
 @app.get('/api/admin/users')
 async def admin_list_users(authorization: str | None = Header(None)):
     principal = await current_principal(authorization)
@@ -748,6 +811,29 @@ async def admin_list_candidates(authorization: str | None = Header(None)):
     if principal.get("role") not in {"admin", "super_admin"}:
         raise HTTPException(403, "Admin access required")
     return {"candidates": await db.list_all_candidates()}
+
+
+@app.get('/api/admin/applications')
+async def admin_list_applications(authorization: str | None = Header(None)):
+    principal = await current_principal(authorization)
+    if principal.get("role") not in {"admin", "super_admin"}:
+        raise HTTPException(403, "Admin access required")
+    applications = [
+        application
+        async for application in db.applications.find({}, {
+            "application_id": 1,
+            "candidate_id": 1,
+            "batch_id": 1,
+            "job_url": 1,
+            "application_status": 1,
+            "approval_status": 1,
+            "created_at": 1,
+            "updated_at": 1,
+            "submission_confirmation": 1,
+            "data": 1,
+        })
+    ]
+    return {"applications": applications}
 
 @app.post('/api/admin/assignments')
 async def admin_assign_candidate(
@@ -1218,14 +1304,16 @@ async def process_application_batch(
     application_ids: list[str],
     batch_id: str,
 ) -> None:
-    pause_statuses = {
+    manual_statuses = {
         "Waiting for manual consent",
         "Waiting for manual login",
         "Opened for manual entry",
         "Requires manual intervention",
     }
-    completed = 0
-    failed = 0
+    batch = await db.batches.find_one({"batch_id": batch_id})
+    completed = int((batch or {}).get("completed_applications") or 0)
+    failed = int((batch or {}).get("failed_applications") or 0)
+    waiting_for_candidate = False
     for aid in application_ids:
         if aid not in queued_application_ids:
             continue
@@ -1235,31 +1323,93 @@ async def process_application_batch(
             {"application_status": 1},
         )
         status = (application or {}).get("application_status") or "Failed"
-        if status in pause_statuses:
-            await db.batches.update_one(
-                {"batch_id": batch_id},
-                {"$set": {
-                    "overall_status": "Waiting for candidate",
-                    "completed_applications": completed,
-                    "failed_applications": failed,
-                    "updated_at": datetime.now(timezone.utc),
-                }},
-            )
-            break
+        if status in manual_statuses or status == "Pending":
+            waiting_for_candidate = True
         if status == "Failed":
             failed += 1
             continue
+        if status == "Pending":
+            continue
         completed += 1
-    else:
-        await db.batches.update_one(
-            {"batch_id": batch_id},
-            {"$set": {
-                "overall_status": "Completed",
-                "completed_applications": completed,
-                "failed_applications": failed,
-                "updated_at": datetime.now(timezone.utc),
-            }},
+    await db.batches.update_one(
+        {"batch_id": batch_id},
+        {"$set": {
+            "overall_status": (
+                "Waiting for candidate" if waiting_for_candidate else "Completed"
+            ),
+            "completed_applications": completed,
+            "failed_applications": failed,
+            "updated_at": datetime.now(timezone.utc),
+        }},
+    )
+    for application_id in (batch or {}).get("application_ids", []):
+        application = await db.applications.find_one(
+            {"application_id": application_id},
+            {"application_status": 1},
         )
+        status = (application or {}).get("application_status")
+        if status in manual_statuses or status == "Pending":
+            await db.batches.update_one(
+                {"batch_id": batch_id},
+                {"$set": {"overall_status": "Waiting for candidate"}},
+            )
+            break
+
+
+async def resume_pending_batch(batch_id: str | None, background: BackgroundTasks) -> bool:
+    if not batch_id:
+        return False
+    batch = await db.batches.find_one({"batch_id": batch_id})
+    if not batch:
+        return False
+
+    application_ids = batch.get("application_ids") or []
+    applications = [
+        await db.applications.find_one({"application_id": application_id})
+        for application_id in application_ids
+    ]
+    pending_ids = [
+        application_id
+        for application_id, application in zip(application_ids, applications)
+        if application and application.get("application_status") == "Pending"
+    ]
+    if not pending_ids or not queue_application_batch(pending_ids, batch_id, background):
+        return False
+
+    await db.batches.update_one(
+        {"batch_id": batch_id},
+        {"$set": {
+            "overall_status": "Processing",
+            "updated_at": datetime.now(timezone.utc),
+        }},
+    )
+    return True
+
+
+async def resume_waiting_application_batches() -> None:
+    async for batch in db.batches.find({"overall_status": "Waiting for candidate"}):
+        batch_id = batch.get("batch_id")
+        if not batch_id:
+            continue
+        pending_ids = []
+        for application_id in batch.get("application_ids") or []:
+            application = await db.applications.find_one(
+                {"application_id": application_id},
+                {"application_status": 1},
+            )
+            if (
+                application
+                and application.get("application_status") == "Pending"
+                and application_id not in queued_application_ids
+                and application_id not in running_application_ids
+            ):
+                pending_ids.append(application_id)
+        if not pending_ids:
+            continue
+        queued_application_ids.update(pending_ids)
+        task = asyncio.create_task(process_application_batch(pending_ids, batch_id))
+        batch_tasks.add(task)
+        task.add_done_callback(batch_tasks.discard)
 
 
 async def run_application(aid:str):
@@ -1389,6 +1539,10 @@ async def _run_application(aid:str):
                 resume_profile["email"] = supporting_email
             if supporting_password:
                 resume_profile["portal_password"] = supporting_password
+        for key in ("phone", "phone_country_code"):
+            supporting_value = str(supporting_profile_data.get(key) or "").strip()
+            if supporting_value:
+                resume_profile[key] = supporting_value
 
         authorized_password = extract_portal_password(
             resume_profile,
@@ -1928,15 +2082,37 @@ async def _run_application(aid:str):
                     and await has_authentication_gate(current_page)
                     and await has_login_failure(current_page)
                 ):
-                    signup_attempted = True
-                    await set_application_status(
-                        "Trying account registration",
-                        error_details=(
-                            "The login failed. The portal signup flow is being tried "
-                            "automatically with the saved password."
-                        ),
-                    )
-                    if await click_account_creation_action(current_page):
+                    recovery_started = False
+                    if await click_forgot_password_action(current_page):
+                        recovery_started = await fill_password_recovery_email(
+                            current_page,
+                            email,
+                        )
+                        if recovery_started:
+                            recovery_started = await submit_password_recovery(
+                                current_page,
+                            )
+                        if recovery_started:
+                            await set_application_status(
+                                "Waiting for password recovery",
+                                error_details=(
+                                    "Password recovery was submitted. Complete the "
+                                    "verification/reset step in the open Playwright window."
+                                ),
+                            )
+                            await current_page.wait_for_timeout(1500)
+                    if recovery_started:
+                        signup_attempted = False
+                    else:
+                        signup_attempted = True
+                    if not recovery_started and await click_account_creation_action(current_page):
+                        await set_application_status(
+                            "Trying account registration",
+                            error_details=(
+                                "The login failed. The portal signup flow is being tried "
+                                "automatically with the saved password."
+                            ),
+                        )
                         await fill_portal_credentials(
                             current_page,
                             email,
@@ -2298,7 +2474,9 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
         })
         if not supporting_document:
             raise HTTPException(404, "Supporting candidate DOCX not found")
-    urls=list(dict.fromkeys(validate_job_url(url) for url in body.urls))
+    validated_urls = [validate_job_url(url) for url in body.urls]
+    urls=list(dict.fromkeys(validated_urls))
+    duplicate_url_count = len(validated_urls) - len(urls)
     bid=str(uuid4()); now=datetime.now(timezone.utc); ids=[]
     for url in urls:
         aid=str(uuid4())
@@ -2333,6 +2511,8 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
         "candidate_id":owner,
         "application_ids":ids,
         "total_applications":len(ids),
+        "requested_url_count":len(body.urls),
+        "duplicate_url_count":duplicate_url_count,
         "completed_applications":0,
         "failed_applications":0,
         "overall_status":"Processing",
@@ -2343,6 +2523,9 @@ async def start(body:BatchIn,background:BackgroundTasks,authorization:str|None=H
         "batch_id":bid,
         "application_ids":ids,
         "status":"Processing",
+        "total_applications":len(ids),
+        "requested_url_count":len(body.urls),
+        "duplicate_url_count":duplicate_url_count,
     }
 @app.get('/api/applications/batch/{batch_id}')
 async def batch_get(batch_id:str,authorization:str|None=Header(None)):
@@ -2361,7 +2544,7 @@ async def application_get(application_id:str,authorization:str|None=Header(None)
     await authorize_candidate_access(principal, d["candidate_id"])
     return d
 @app.post('/api/applications/{application_id}/cancel')
-async def cancel(application_id:str,authorization:str|None=Header(None)):
+async def cancel(application_id:str,background:BackgroundTasks,authorization:str|None=Header(None)):
     principal = await require_employee(authorization)
     application = await db.applications.find_one({"application_id": application_id})
     if not application:
@@ -2370,9 +2553,10 @@ async def cancel(application_id:str,authorization:str|None=Header(None)):
     owner = application["candidate_id"]
     r=await db.applications.update_one({"application_id":application_id,"candidate_id":owner,"application_status":{"$nin":["Submitted","Submitting"]}},{"$set":{"application_status":"Cancelled","updated_at":datetime.now(timezone.utc)}})
     if not r.matched_count: raise HTTPException(409,"Cannot cancel; application missing or already submitting")
+    await resume_pending_batch(application.get("batch_id"), background)
     return {"status":"Cancelled"}
 @app.post('/api/applications/{application_id}/confirm-submission')
-async def confirm_submission(application_id:str,authorization:str|None=Header(None)):
+async def confirm_submission(application_id:str,background:BackgroundTasks,authorization:str|None=Header(None)):
     principal = await require_employee(authorization)
     application=await db.applications.find_one({"application_id":application_id})
     if not application: raise HTTPException(404,"Application not found")
@@ -2398,6 +2582,7 @@ async def confirm_submission(application_id:str,authorization:str|None=Header(No
     )
     if not result.matched_count:
         raise HTTPException(409,"Application status changed; refresh and try again")
+    await resume_pending_batch(application.get("batch_id"), background)
     return {"status":"Submitted","already_confirmed":False}
 @app.get('/api/applications/{application_id}/questions')
 async def questions(application_id:str,authorization:str|None=Header(None)):
@@ -2425,7 +2610,7 @@ async def approve(application_id:str,authorization:str|None=Header(None)):
     await db.applications.update_one({"application_id":application_id,"candidate_id":a["candidate_id"]},{"$set":{"approval_status":"Approved","application_status":"Requires manual intervention","error_details":"Submission adapter is not configured; no submission was attempted.","updated_at":datetime.now(timezone.utc)}})
     return {"status":"Requires manual intervention","submitted":False}
 @app.post('/api/applications/{application_id}/reject')
-async def reject(application_id:str,authorization:str|None=Header(None)):
+async def reject(application_id:str,background:BackgroundTasks,authorization:str|None=Header(None)):
     principal = await require_employee(authorization)
     application = await db.applications.find_one({"application_id": application_id})
     if not application:
@@ -2434,6 +2619,7 @@ async def reject(application_id:str,authorization:str|None=Header(None)):
     owner = application["candidate_id"]
     r=await db.applications.update_one({"application_id":application_id,"candidate_id":owner,"application_status":"Awaiting final approval"},{"$set":{"approval_status":"Rejected","application_status":"Cancelled","updated_at":datetime.now(timezone.utc)}})
     if not r.matched_count: raise HTTPException(409,"Application is not awaiting approval")
+    await resume_pending_batch(application.get("batch_id"), background)
     return {"status":"Cancelled"}
 @app.get('/api/applications/{application_id}/status')
 async def status(application_id:str,authorization:str|None=Header(None)):

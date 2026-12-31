@@ -174,9 +174,10 @@ class PostgreSQLStore:
                     created_at TIMESTAMPTZ NOT NULL
                 );
                 ALTER TABLE app_users ALTER COLUMN candidate_id DROP NOT NULL;
+                ALTER TABLE app_users ADD COLUMN IF NOT EXISTS team_leader_id TEXT;
                 ALTER TABLE app_users DROP CONSTRAINT IF EXISTS app_users_role_check;
                 ALTER TABLE app_users ADD CONSTRAINT app_users_role_check
-                    CHECK (role IN ('candidate', 'employee', 'admin', 'super_admin'));
+                    CHECK (role IN ('candidate', 'employee', 'team_leader', 'admin', 'super_admin'));
                 CREATE TABLE IF NOT EXISTS auth_sessions (
                     session_hash TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
@@ -711,7 +712,7 @@ class PostgreSQLStore:
         display_name: str,
         role: str,
     ) -> dict | None:
-        if role not in {"employee", "admin", "super_admin"}:
+        if role not in {"employee", "team_leader", "admin", "super_admin"}:
             raise ValueError("Unsupported staff role")
         await self.connect()
         assert self.pool is not None
@@ -847,11 +848,85 @@ class PostgreSQLStore:
         async with self.pool.acquire() as connection:
             rows = await connection.fetch(
                 """
-                SELECT user_id, normalized_email, display_name, role, is_active, created_at
+                SELECT user_id, normalized_email, display_name, role, team_leader_id,
+                       is_active, created_at
                 FROM app_users
-                WHERE role IN ('employee', 'admin', 'super_admin')
+                WHERE role IN ('employee', 'team_leader', 'admin', 'super_admin')
                 ORDER BY created_at
                 """
+            )
+        return [dict(row) for row in rows]
+
+    async def assign_team_leader(
+        self,
+        employee_id: str,
+        team_leader_id: str,
+    ) -> bool:
+        await self.connect()
+        assert self.pool is not None
+        async with self.pool.acquire() as connection:
+            result = await connection.fetchrow(
+                """
+                UPDATE app_users
+                SET team_leader_id=$2
+                WHERE user_id=$1 AND role='employee'
+                  AND EXISTS (
+                      SELECT 1 FROM app_users
+                      WHERE user_id=$2 AND role='team_leader'
+                  )
+                RETURNING user_id
+                """,
+                employee_id,
+                team_leader_id,
+            )
+        return bool(result)
+
+    async def list_team_leader_candidates(
+        self,
+        team_leader_id: str,
+    ) -> list[dict]:
+        await self.connect()
+        assert self.pool is not None
+        async with self.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """
+                SELECT c.candidate_id, c.email, c.account_status,
+                       c.structured_profile, ec.created_at AS assigned_at,
+                       ec.employee_id, u.display_name AS employee_name
+                FROM app_users AS u
+                JOIN employee_candidates AS ec ON ec.employee_id=u.user_id
+                JOIN candidates AS c ON c.candidate_id=ec.candidate_id
+                WHERE u.role='employee' AND u.team_leader_id=$1
+                ORDER BY ec.created_at DESC
+                """,
+                team_leader_id,
+            )
+        candidates = []
+        for row in rows:
+            candidate = dict(row)
+            if isinstance(candidate["structured_profile"], str):
+                candidate["structured_profile"] = json.loads(candidate["structured_profile"])
+            candidates.append(candidate)
+        return candidates
+
+    async def list_team_leader_applications(
+        self,
+        team_leader_id: str,
+    ) -> list[dict]:
+        await self.connect()
+        assert self.pool is not None
+        async with self.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """
+                SELECT a.*, ec.employee_id,
+                       u.display_name AS employee_name
+                FROM applications AS a
+                JOIN employee_candidates AS ec ON ec.candidate_id=a.candidate_id
+                JOIN app_users AS u ON u.user_id=ec.employee_id
+                WHERE u.role='employee' AND u.team_leader_id=$1
+                ORDER BY a.updated_at DESC NULLS LAST
+                """,
+                team_leader_id,
             )
         return [dict(row) for row in rows]
 

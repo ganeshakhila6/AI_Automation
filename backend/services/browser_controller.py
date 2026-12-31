@@ -232,9 +232,9 @@ async def _resolve_locator(page: Page, locator_spec: dict):
     if strategy == "label":
         return page.get_by_label(value, exact=False).first
     if strategy == "id":
-        return page.locator(f"#{value}").first
+        return page.locator(f"[id={json.dumps(value)}]").first
     if strategy == "name":
-        return page.locator(f'[name="{value}"]').first
+        return page.locator(f"[name={json.dumps(value)}]").first
     if strategy == "css":
         return page.locator(value).first
     raise OpenAIError(f"Unsupported locator strategy: {strategy}")

@@ -1,9 +1,9 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, Response
 
 import backend.main as main
 from backend.config import settings
@@ -63,12 +63,13 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         main.browser_sessions.clear()
         main.queued_application_ids.clear()
         main.running_application_ids.clear()
+        main.batch_tasks.clear()
         main.validate_job_url = lambda url: url
         self.applications = FakeCollection()
         self.batches = FakeCollection()
         self.resumes = FakeCollection([{
             "resume_id": "resume-1",
-            "candidate_id": "local-user",
+            "candidate_id": "candidate-1",
         }])
         main.db = SimpleNamespace(
             applications=self.applications,
@@ -84,17 +85,22 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         main.browser_sessions.update(self.original_sessions)
         main.queued_application_ids.clear()
         main.running_application_ids.clear()
+        main.batch_tasks.clear()
 
     async def start(self, urls, background=None):
-        return await main.start(
-            main.BatchIn(
-                candidate_id="local-user",
-                resume_id="resume-1",
-                urls=urls,
-            ),
-            background if background is not None else BackgroundTasks(),
-            f"Bearer {settings.api_token}",
-        )
+        with (
+            patch.object(main, "require_employee", new=AsyncMock(return_value={"employee_id": "employee-1"})),
+            patch.object(main, "authorize_candidate_access", new=AsyncMock()),
+        ):
+            return await main.start(
+                main.BatchIn(
+                    candidate_id="candidate-1",
+                    resume_id="resume-1",
+                    urls=urls,
+                ),
+                background if background is not None else BackgroundTasks(),
+                f"Bearer {settings.api_token}",
+            )
 
     async def test_each_click_creates_a_fresh_attempt_for_the_same_url(self):
         url = "https://jobs.example.com/role"
@@ -141,6 +147,135 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls, application_ids)
 
+    async def test_batch_processor_continues_after_manual_intervention_status(self):
+        application_ids = ["application-1", "application-2", "application-3"]
+        statuses = {
+            "application-1": "Ready for review",
+            "application-2": "Opened for manual entry",
+            "application-3": "Ready for review",
+        }
+        calls = []
+        self.batches.documents.append({
+            "batch_id": "batch-manual-continuation",
+            "completed_applications": 0,
+            "failed_applications": 0,
+        })
+        original_run_application = main.run_application
+        original_find_one = main.db.applications.find_one
+
+        async def fake_run(application_id):
+            calls.append(application_id)
+            main.queued_application_ids.discard(application_id)
+
+        async def fake_find_one(query, projection=None):
+            application_id = query["application_id"]
+            return {
+                "application_id": application_id,
+                "application_status": statuses[application_id],
+            }
+
+        main.queued_application_ids.update(application_ids)
+        main.run_application = fake_run
+        main.db.applications.find_one = fake_find_one
+        try:
+            await main.process_application_batch(
+                application_ids,
+                "batch-manual-continuation",
+            )
+        finally:
+            main.run_application = original_run_application
+            main.db.applications.find_one = original_find_one
+            main.queued_application_ids.difference_update(application_ids)
+
+        batch = self.batches.documents[0]
+        self.assertEqual(calls, application_ids)
+        self.assertEqual(batch["overall_status"], "Waiting for candidate")
+        self.assertEqual(batch["completed_applications"], 3)
+
+    async def test_startup_requeues_pending_links_behind_manual_status(self):
+        self.applications.documents.extend([
+            {
+                "application_id": "application-manual",
+                "application_status": "Opened for manual entry",
+            },
+            {
+                "application_id": "application-pending",
+                "application_status": "Pending",
+            },
+        ])
+        self.batches.documents.append({
+            "batch_id": "batch-recovery",
+            "application_ids": ["application-manual", "application-pending"],
+            "overall_status": "Waiting for candidate",
+        })
+        calls = []
+        original_process_batch = main.process_application_batch
+
+        async def fake_process_batch(application_ids, batch_id):
+            calls.append((application_ids, batch_id))
+
+        main.process_application_batch = fake_process_batch
+        try:
+            await main.resume_waiting_application_batches()
+            await asyncio.gather(*list(main.batch_tasks))
+        finally:
+            main.process_application_batch = original_process_batch
+            main.batch_tasks.clear()
+
+        self.assertEqual(
+            calls,
+            [(["application-pending"], "batch-recovery")],
+        )
+        self.assertIn("application-pending", main.queued_application_ids)
+
+    async def test_confirming_manual_step_queues_remaining_batch_links(self):
+        manual_application = {
+            "application_id": "application-manual",
+            "batch_id": "batch-manual",
+            "candidate_id": "candidate-1",
+            "application_status": "Opened for manual entry",
+        }
+        pending_application = {
+            "application_id": "application-pending",
+            "batch_id": "batch-manual",
+            "candidate_id": "candidate-1",
+            "application_status": "Pending",
+        }
+        self.applications.documents.extend([manual_application, pending_application])
+        self.batches.documents.append({
+            "batch_id": "batch-manual",
+            "application_ids": ["application-manual", "application-pending"],
+            "completed_applications": 0,
+            "failed_applications": 0,
+        })
+        application_ids = ["application-manual", "application-pending"]
+        main.queued_application_ids.update(application_ids)
+        original_run_application = main.run_application
+
+        async def fake_run(application_id):
+            main.queued_application_ids.discard(application_id)
+
+        main.run_application = fake_run
+        try:
+            await main.process_application_batch(application_ids, "batch-manual")
+        finally:
+            main.run_application = original_run_application
+
+        self.assertNotIn("application-pending", main.queued_application_ids)
+        background = BackgroundTasks()
+        with (
+            patch.object(main, "require_employee", new=AsyncMock(return_value={"employee_id": "employee-1"})),
+            patch.object(main, "authorize_candidate_access", new=AsyncMock()),
+        ):
+            result = await main.confirm_submission(
+                "application-manual",
+                background,
+                f"Bearer {settings.api_token}",
+            )
+
+        self.assertEqual(result["status"], "Submitted")
+        self.assertEqual(len(background.tasks), 1)
+        self.assertIn("application-pending", main.queued_application_ids)
 
     async def test_duplicate_urls_in_one_click_open_only_one_page(self):
         background = BackgroundTasks()
@@ -154,6 +289,9 @@ class ApplicationFreshAttemptTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len(result["application_ids"]), 1)
+        self.assertEqual(result["requested_url_count"], 2)
+        self.assertEqual(result["duplicate_url_count"], 1)
+        self.assertEqual(result["total_applications"], 1)
         self.assertEqual(len(self.applications.documents), 1)
         self.assertEqual(len(background.tasks), 1)
 

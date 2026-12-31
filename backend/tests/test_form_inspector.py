@@ -849,6 +849,52 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await form_inspector.click_forgot_password_action(page))
             await browser.close()
 
+    async def test_password_recovery_email_and_submit_are_executed(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form onsubmit="event.preventDefault()">
+                       <input id="email" type="email" autocomplete="email">
+                       <button type="submit">Send verification code</button>
+                   </form>"""
+            )
+
+            self.assertTrue(
+                await form_inspector.fill_password_recovery_email(
+                    page,
+                    "candidate@example.com",
+                )
+            )
+            self.assertTrue(await form_inspector.submit_password_recovery(page))
+            self.assertEqual(
+                await page.locator("#email").input_value(),
+                "candidate@example.com",
+            )
+            await browser.close()
+
+    async def test_login_failure_detects_or_password_may_be_incorrect(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                "<p>The username or password may be incorrect, or access might be restricted.</p>"
+            )
+
+            self.assertTrue(await form_inspector.has_login_failure(page))
+            await browser.close()
+
+    async def test_accept_all_cookies_click_is_not_dependent_on_cookie_container(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<div id="consent"><button type="button">Accept All Cookies</button></div>"""
+            )
+
+            self.assertTrue(await form_inspector.accept_cookie_consent(page))
+            await browser.close()
+
     async def test_ey_apply_dropdown_opens_application_option(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)

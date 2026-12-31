@@ -1,5 +1,7 @@
 from pathlib import Path
 import re
+import ast
+import json
 from pypdf import PdfReader
 from docx import Document
 
@@ -86,6 +88,47 @@ def _split_name(full_name: str | None) -> tuple[str | None, str | None]:
     return parts[0], " ".join(parts[1:]) or None
 
 
+def _structured_name_profile(text: str) -> dict:
+    first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if not first_line.startswith("{"):
+        return {}
+    try:
+        parsed = json.loads(first_line)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            parsed = ast.literal_eval(first_line)
+        except (SyntaxError, ValueError):
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+
+    aliases = {
+        "first_name": ("firstName", "first_name", "given_name"),
+        "last_name": ("lastName", "last_name", "surname"),
+        "full_name": ("fullName", "full_name", "name"),
+        "email": ("email", "emailAddress"),
+        "phone": ("phone", "phoneNumber", "mobile"),
+    }
+    result = {}
+    for target, keys in aliases.items():
+        for key in keys:
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                result[target] = value.strip()
+                break
+    if result.get("full_name"):
+        first, last = _split_name(result["full_name"])
+        result.setdefault("first_name", first)
+        result.setdefault("last_name", last)
+    elif result.get("first_name") or result.get("last_name"):
+        result["full_name"] = " ".join(
+            part
+            for part in (result.get("first_name"), result.get("last_name"))
+            if part
+        )
+    return result
+
+
 INDIAN_STATES = (
     "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh",
     "Goa", "Gujarat", "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka",
@@ -133,13 +176,19 @@ def _extract_skills(lines: list[str]) -> list[str]:
 
 
 def profile(text: str) -> dict:
+    structured = _structured_name_profile(text)
     email = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text)
     phone = re.search(r"(?:\+?\d[\d ()-]{7,}\d)", text)
     first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
     name_match = re.match(r"^(?:candidate\s+name|full\s+name|name)\s*[:|-]\s*(.+)$", first_line, re.IGNORECASE)
     full_name = (name_match.group(1) if name_match else first_line).strip()
+    if structured:
+        full_name = structured.get("full_name") or full_name
     full_name = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "", full_name).strip(" |,")
     first_name, last_name = _split_name(full_name)
+    if structured:
+        first_name = structured.get("first_name") or first_name
+        last_name = structured.get("last_name") or last_name
     sections = _sections(text)
     location = None
     location_match = re.search(
@@ -163,8 +212,8 @@ def profile(text: str) -> dict:
         "full_name": full_name or None,
         "first_name": first_name,
         "last_name": last_name,
-        "email": email.group(0) if email else None,
-        "phone": phone.group(0) if phone else None,
+        "email": structured.get("email") or (email.group(0) if email else None),
+        "phone": structured.get("phone") or (phone.group(0) if phone else None),
         "location": location,
         "state": region,
         "region": region,
@@ -192,6 +241,8 @@ def merge_profile(text: str, saved_profile: dict) -> dict:
         merged["last_name"] = saved.get("last_name") or derived_last
 
     for key, value in saved.items():
+        if key in {"first_name", "last_name", "full_name"} and not isinstance(value, str):
+            continue
         if isinstance(value, list):
             combined = list(value)
             for item in merged.get(key, []):
@@ -322,14 +373,29 @@ def supporting_profile(text: str) -> dict:
         "current_location": "location",
         "city": "location",
         "address": "location",
+        "phone": "phone",
+        "phone_number": "phone",
+        "mobile": "phone",
+        "mobile_number": "phone",
+        "telephone_number": "phone",
+        "cell_phone": "phone",
+        "contact_number": "phone",
+        "country_code": "phone_country_code",
+        "phone_country_code": "phone_country_code",
+        "dialing_code": "phone_country_code",
+        "dialling_code": "phone_country_code",
         "what_is_your_full_name": "full_name",
         "what_is_your_email_address": "email",
         "what_is_your_phone_number": "phone",
+        "what_is_your_mobile_number": "phone",
         "what_is_your_current_total_ctc": "current_ctc",
         "what_is_your_expected_ctc": "expected_ctc",
         "what_is_your_notice_period": "notice_period_days",
         "how_much_relevant_ai_genai_experience_do_you_have": "relevant_experience",
         "how_much_total_experience_do_you_have": "total_experience",
+        "total_experience": "total_experience",
+        "experience_years": "experience_years",
+        "experience_months": "experience_months",
         "what_is_your_current_address": "location",
         "current_address": "location",
         "what_is_your_permanent_address": "permanent_address",
@@ -345,6 +411,16 @@ def supporting_profile(text: str) -> dict:
         "have_you_previously_worked_for_this_company_or_its_group": "previous_employee",
         "what_is_your_nationality": "country",
         "what_is_your_country": "country",
+        "work_authorization": "work_authorization",
+        "legal_work_authorization": "work_authorization",
+        "are_you_legally_authorized_to_work": "work_authorization",
+        "visa_sponsorship": "visa_sponsorship",
+        "require_visa_sponsorship": "visa_sponsorship",
+        "will_you_require_visa_sponsorship": "visa_sponsorship",
+        "preferred_location": "preferred_location",
+        "referral": "referral",
+        "referral_name": "referral_name",
+        "referral_email": "referral_email",
         "country_of_residence": "country",
         "country_region_of_residence": "country",
         "country_region": "country",
@@ -374,6 +450,13 @@ def supporting_profile(text: str) -> dict:
     current_ctc = q(r"(?:current.*total.*ctc|current_ctc)")
     expected_ctc = q(r"(?:expected.*ctc)")
     notice_period = q(r"(?:notice.*period)")
+    work_authorization = q(
+        r"(?:legally.*authorized.*(?:work|employment)|work.*authorization)"
+    )
+    visa_sponsorship = q(
+        r"(?:require.*visa.*sponsorship|visa.*sponsorship)"
+    )
+    preferred_location = q(r"(?:preferred.*location)")
     if full_name:
         parsed["full_name"] = full_name
         name_parts = full_name.split()
@@ -401,6 +484,21 @@ def supporting_profile(text: str) -> dict:
         match = re.search(r"\d+", notice_period)
         if match:
             parsed["notice_period_days"] = match.group(0)
+    total_experience = q(r"(?:total.*experience|experience.*(?:years|months)|experience_years)")
+    if total_experience:
+        years_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)", total_experience, re.I)
+        months_match = re.search(r"(\d+)\s*(?:months?|mos?)", total_experience, re.I)
+        if years_match:
+            parsed["experience_years"] = str(int(float(years_match.group(1)))) if float(years_match.group(1)).is_integer() else years_match.group(1)
+        if months_match:
+            parsed["experience_months"] = months_match.group(1)
+        parsed["total_experience"] = total_experience
+    if work_authorization:
+        parsed["work_authorization"] = work_authorization
+    if visa_sponsorship:
+        parsed["visa_sponsorship"] = visa_sponsorship
+    if preferred_location:
+        parsed["preferred_location"] = preferred_location
     region = infer_region(
         " ".join(
             str(parsed.get(key) or "")

@@ -9,11 +9,30 @@ from backend.services.resume_parser import (
 
 
 class ResumeProfileExtractionTests(unittest.TestCase):
+    def test_extracts_name_and_phone_from_json_like_first_line(self):
+        extracted = profile(
+            "{'firstName': 'Ganesh', 'lastName': 'Akhila Sistla', "
+            "'email': 'ganesh@example.com', 'phone': '+91 9030228941'}"
+        )
+        self.assertEqual(extracted["first_name"], "Ganesh")
+        self.assertEqual(extracted["last_name"], "Akhila Sistla")
+        self.assertEqual(extracted["full_name"], "Ganesh Akhila Sistla")
+        self.assertEqual(extracted["phone"], "+91 9030228941")
+
     def test_extracts_country_of_residence_alias(self):
         supporting = supporting_profile(
             "Q21. Country/Region of Residence?\nA. United States"
         )
         self.assertEqual(supporting["country"], "United States")
+
+    def test_extracts_phone_and_country_code_from_supporting_document(self):
+        supporting = supporting_profile(
+            "Q12. Phone Number\nA. +919030226941\n"
+            "Q13. Country Code\nA. +91"
+        )
+
+        self.assertEqual(supporting["phone"], "+919030226941")
+        self.assertEqual(supporting["phone_country_code"], "+91")
 
     def test_preserves_exact_password_value(self):
         supporting = supporting_profile(
@@ -84,6 +103,14 @@ class ResumeProfileExtractionTests(unittest.TestCase):
         self.assertEqual(supporting["portal_password"], "Akhila@123")
         self.assertEqual(supporting["linkedin_url"], "https://linkedin.com/in/example")
         self.assertEqual(supporting["github_url"], "https://github.com/example")
+
+    def test_extracts_work_authorization_and_visa_sponsorship_aliases(self):
+        supporting = supporting_profile(
+            "Are you legally authorized to work? | Yes\n"
+            "Will you require visa sponsorship? | No"
+        )
+        self.assertEqual(supporting["work_authorization"], "Yes")
+        self.assertEqual(supporting["visa_sponsorship"], "No")
 
     def test_extracts_password_from_pdf_style_text(self):
         cases = (

@@ -8,7 +8,7 @@ from backend.config import (
     DEMO_PASSWORD,
     settings,
 )
-from fastapi import HTTPException, Response
+from fastapi import BackgroundTasks, HTTPException, Response
 from starlette.requests import Request
 
 
@@ -113,6 +113,73 @@ class CandidateSummaryTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertIn("HttpOnly", response.headers["set-cookie"])
+
+    async def test_admin_login_accepts_only_admin_accounts(self):
+        original_db = main.db
+        fake_db = SimpleNamespace(
+            get_candidate_account=AsyncMock(side_effect=[
+                {
+                    "user_id": "admin-1",
+                    "normalized_email": "admin@example.com",
+                    "password_hash": "stored-hash",
+                    "display_name": "Admin",
+                    "role": "admin",
+                    "candidate_id": None,
+                    "email_verified": True,
+                },
+                {
+                    "user_id": "employee-1",
+                    "normalized_email": "employee@example.com",
+                    "password_hash": "stored-hash",
+                    "display_name": "Employee",
+                    "role": "employee",
+                    "candidate_id": None,
+                    "email_verified": True,
+                },
+            ]),
+            create_auth_session=AsyncMock(),
+        )
+        main.db = fake_db
+
+        def make_request():
+            return Request({
+                "type": "http",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/session/login",
+                "raw_path": b"/api/session/login",
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 50000),
+                "server": ("127.0.0.1", 8001),
+            })
+
+        try:
+            with patch.object(main, "verify_password", return_value=True):
+                result = await main.session_login(
+                    main.SessionLogin(
+                        email="admin@example.com",
+                        password="admin-password",
+                        login_role="admin",
+                    ),
+                    make_request(),
+                    Response(),
+                )
+                with self.assertRaises(HTTPException) as error:
+                    await main.session_login(
+                        main.SessionLogin(
+                            email="employee@example.com",
+                            password="employee-password",
+                            login_role="admin",
+                        ),
+                        make_request(),
+                        Response(),
+                    )
+        finally:
+            main.db = original_db
+
+        self.assertEqual(result["role"], "admin")
+        self.assertEqual(error.exception.status_code, 403)
 
     async def test_candidate_registration_creates_a_scoped_session(self):
         original_db = main.db
@@ -404,6 +471,7 @@ class CandidateSummaryTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await main.confirm_submission(
                 "application-1",
+                BackgroundTasks(),
                 f"Bearer {settings.api_token}",
             )
         finally:
@@ -427,6 +495,7 @@ class CandidateSummaryTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await main.confirm_submission(
                 "application-1",
+                BackgroundTasks(),
                 f"Bearer {settings.api_token}",
             )
         finally:

@@ -49,6 +49,7 @@ SENSITIVE_FIELD_TERMS = (
     "login",
     "search jobs",
     "job search",
+    "referral",
 )
 
 
@@ -87,6 +88,8 @@ def _field_is_excluded(field: dict) -> bool:
 
 def _direct_profile_value(field: dict, profile: dict) -> str | None:
     description = _field_description(field)
+    if re.search(r"\breferr(?:al|ed|er)\b", description):
+        return None
     if re.search(r"\b(?:experience|years?\s+of\s+experience)\b", description):
         total_experience = profile.get("total_experience") or profile.get("experience_years")
         if isinstance(total_experience, str):
@@ -212,7 +215,7 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
     if re.search(r"\b(?:experience|employment|work history)\b", description) and not re.search(r"employer|company|organization|organisation|job|role|position|title", description):
         if experience_lines:
             return experience_lines[0]
-    location = profile.get("location")
+    location = profile.get("preferred_location") or profile.get("location")
     location_parts = (
         [part.strip() for part in location.split(",") if part.strip()]
         if isinstance(location, str)
@@ -275,6 +278,38 @@ def _answer_fits_field(field: dict, value: str) -> bool:
     )
 
 
+def _field_requires_generated_answer(field: dict) -> bool:
+    description = _field_description(field)
+    return bool(
+        re.search(
+            r"\b(?:why|what makes|qualifies|qualification|motivation|"
+            r"describe|tell us|briefly|strengths?|contribution)\b",
+            description,
+        )
+        and field.get("tag") in {"textarea", "input"}
+    )
+
+
+def _has_generated_answer_evidence(field: dict, evidence: str, source: str) -> bool:
+    normalized_evidence = evidence.strip().casefold()
+    normalized_source = source.casefold()
+    if len(normalized_evidence) < 30:
+        return False
+    evidence_words = {
+        word
+        for word in re.findall(r"[a-z0-9]+", normalized_evidence)
+        if len(word) > 2
+    }
+    evidence_in_source = normalized_evidence and normalized_evidence in normalized_source
+    if evidence_in_source:
+        return True
+    source_words = set(re.findall(r"[a-z0-9]+", normalized_source))
+    evidence_overlap = bool(evidence_words) and (
+        len(evidence_words & source_words) / len(evidence_words) >= 0.5
+    )
+    return evidence_overlap
+
+
 def validate_suggestions(fields: list[dict], suggestions: object, source: str) -> dict[int, str]:
     if not isinstance(suggestions, list):
         raise OpenAIError("The OpenAI model returned an invalid answer list.")
@@ -323,7 +358,10 @@ def validate_suggestions(fields: list[dict], suggestions: object, source: str) -
             profile_address = re.search(r'"(?:address|address_line_1)"\s*:', source, re.I)
             if not address_evidence and not profile_address:
                 continue
-        if not _has_exact_evidence(value, evidence, source):
+        if _field_requires_generated_answer(field):
+            if not _has_generated_answer_evidence(field, evidence, source):
+                continue
+        elif not _has_exact_evidence(value, evidence, source):
             continue
 
         options = field.get("options", [])
@@ -510,10 +548,12 @@ async def map_fields_with_openai(
         "Use the complete label, name, placeholder, and context "
         "together to distinguish similar fields. Never guess, infer personal or protected "
         "traits, invent an answer, answer attestations/consents, or choose a select option "
-        "unless its exact label or value is supported by resume evidence. For every answer, "
+        "unless its exact label or value is supported by resume evidence. For factual fields, "
         "return a short exact value copied from the resume/profile and an exact evidence "
-        "quote that contains that value. Leave fields blank if the match is ambiguous, "
-        "unsupported, sensitive, or requires a generated explanation. Return only JSON "
+        "quote that contains that value. For open-ended screening questions, generate a "
+        "concise, truthful, role-specific answer supported by resume/profile evidence and "
+        "return that evidence as an exact quote. Leave fields blank if the match is ambiguous "
+        "or unsupported. Never fabricate experience, skills, or qualifications. Return only JSON "
         'with this shape: {"answers":[{"index":0,"value":"exact text","evidence":"exact quote"}]}.'
     )
     try:
@@ -650,6 +690,8 @@ async def map_fields_with_openai_vision(
         "degree/program/qualification, skills/tools/technologies and all other resume facts. "
         "and visual position. Never guess protected traits or unsupported facts. For selects, "
         "choose only an exact option label or value from the supplied options. "
+        "For open-ended screening questions, generate a concise, role-specific answer "
+        "supported by the resume/profile and provide an exact evidence quote. "
         "Resume upload fields are never filled from resume text. "
         'Return only JSON: {"answers":[{"index":0,"value":"exact text","evidence":"resume quote"}]}.'
     )

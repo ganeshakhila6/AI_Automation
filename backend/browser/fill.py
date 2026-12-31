@@ -1,6 +1,7 @@
 import logging
 import re
 import asyncio
+import json
 
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
@@ -29,10 +30,25 @@ def _field_locator(page: Page, field: dict):
     field_id = str(field.get("id") or "")
     field_name = str(field.get("name") or "")
     if field_id:
-        return page.locator(f"#{field_id}").first
+        return page.locator(f"[id={json.dumps(field_id)}]").first
     if field_name:
-        return page.locator(f'[name="{field_name}"]').first
+        return page.locator(f"[name={json.dumps(field_name)}]").first
     return page.locator(FIELD_SELECTOR).nth(field["index"])
+
+
+def _field_text(field: dict) -> str:
+    return " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "context", "autocomplete")
+    ).casefold()
+
+
+def _is_referral_field(field: dict) -> bool:
+    return bool(re.search(r"\breferr(?:al|ed|er)\b", _field_text(field)))
+
+
+def _is_linkedin_field(field: dict) -> bool:
+    return bool(re.search(r"\blinkedin\b", _field_text(field)))
 
 
 async def _safe_input_value(locator) -> str:
@@ -198,28 +214,29 @@ def _format_phone(value: str, field: dict) -> str:
     # Strip a dialing prefix (for example +91 or 91, +44 or 44) before
     # placing the national number in a separate phone-number field.
     stripped = value.strip()
-    international_match = re.match(r"^\+(\d{1,3})", stripped)
-    if international_match:
-        code = international_match.group(1)
-        if digits.startswith(code):
-            digits = digits[len(code):]
-    elif stripped.startswith("00"):
-        digits = re.sub(r"\D", "", stripped)
-        known_codes = ("971", "972", "973", "974", "966", "965", "968",
-                       "880", "977", "960", "94", "92", "91", "44", "61",
-                       "49", "33", "39", "34", "81", "86", "52", "55",
-                       "27", "31", "32", "90", "82", "62", "63", "64",
-                       "65", "66", "60", "1")
-        for code in sorted(known_codes, key=len, reverse=True):
-            if digits.startswith("00" + code):
-                digits = digits[2 + len(code):]
-                break
-    elif digits.startswith("91") and len(digits) >= 12:
+    if stripped.startswith("+91") and len(digits) >= 12:
         digits = digits[2:]
-    elif digits.startswith("44") and len(digits) > 10:
-        digits = digits[2:]
-    elif len(digits) > 15:
-        digits = digits[-10:]
+    else:
+        international_match = re.match(r"^\+(\d{1,3})", stripped)
+        if international_match:
+            code = international_match.group(1)
+            if digits.startswith(code):
+                digits = digits[len(code):]
+        elif stripped.startswith("00"):
+            digits = re.sub(r"\D", "", stripped)
+            known_codes = ("971", "972", "973", "974", "966", "965", "968",
+                           "880", "977", "960", "94", "92", "91", "44", "61",
+                           "49", "33", "39", "34", "81", "86", "52", "55",
+                           "27", "31", "32", "90", "82", "62", "63", "64",
+                           "65", "66", "60", "1")
+            for code in sorted(known_codes, key=len, reverse=True):
+                if digits.startswith("00" + code):
+                    digits = digits[2 + len(code):]
+                    break
+        elif digits.startswith("91") and len(digits) >= 12:
+            digits = digits[2:]
+        elif digits.startswith("44") and len(digits) > 10:
+            digits = digits[2:]
     if len(digits) == 10:
         return digits
     if not digits:
@@ -356,6 +373,16 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
                     answer = "yes i have a disability"
                 elif "wish" in normalized:
                     answer = "i don't wish to answer"
+        elif re.search(r"\blegally authorized to work\b", description):
+            work_authorization = str(profile.get("work_authorization") or "").casefold()
+            if not work_authorization:
+                continue
+            answer = "yes" if re.search(r"\b(?:yes|eligible|authorized|citizen)\b", work_authorization) else "no"
+        elif re.search(r"\bvisa sponsorship\b", description):
+            visa_sponsorship = str(profile.get("visa_sponsorship") or "").casefold()
+            if not visa_sponsorship:
+                continue
+            answer = "no" if re.search(r"\b(?:no|not required|none)\b", visa_sponsorship) else "yes"
         elif re.search(r"\b(?:gender|sex)\b", description):
             if isinstance(gender, str):
                 answer = gender.strip().casefold()
@@ -386,6 +413,56 @@ async def _fill_verified_radio_answers(page: Page, profile: dict) -> list[dict]:
             await locator.dispatch_event("input")
             await locator.dispatch_event("change")
             filled.append({"index": -1 - index, "label": label})
+        except PlaywrightError:
+            continue
+
+    custom_controls = page.locator(
+        '[role="radio"], [role="option"], [role="button"], button'
+    )
+    custom_count = await custom_controls.count()
+    for index in range(custom_count):
+        locator = custom_controls.nth(index)
+        try:
+            if not await locator.is_visible() or not await locator.is_enabled():
+                continue
+            text = (await locator.inner_text(timeout=1500)).strip()
+            context = await locator.evaluate(
+                """element => {
+                    const container = element.closest('[role="radiogroup"]')
+                        || element.closest('fieldset')
+                        || element.closest('[class*="row"]')
+                        || element.parentElement;
+                    return (container?.innerText || '').replace(/\\s+/g, ' ').trim();
+                }"""
+            )
+        except PlaywrightError:
+            continue
+        description = f"{context} {text}".casefold()
+        expected = None
+        if re.search(r"\blegally authorized to work\b", description):
+            value = str(profile.get("work_authorization") or "").casefold()
+            if not value:
+                continue
+            expected = "yes" if re.search(r"\b(?:yes|eligible|authorized|citizen)\b", value) else "no"
+        elif re.search(r"\bvisa sponsorship\b", description):
+            value = str(profile.get("visa_sponsorship") or "").casefold()
+            if not value:
+                continue
+            expected = "no" if re.search(r"\b(?:no|not required|none)\b", value) else "yes"
+        if not expected or _normalized_option(text) != expected:
+            continue
+        try:
+            await locator.click(timeout=3000)
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            selected = await locator.evaluate(
+                """element => element.matches(':checked')
+                    || element.getAttribute('aria-checked') === 'true'
+                    || element.getAttribute('aria-selected') === 'true'
+                    || element.classList.contains('selected')"""
+            )
+            if selected:
+                filled.append({"index": -1 - 10000 - index, "label": text})
         except PlaywrightError:
             continue
     return filled
@@ -509,7 +586,7 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
     if re.search(r"\b(?:portfolio|personal\s+(?:site|website)|website|web\s*site)\b", description):
         return profile.get("portfolio_url") or profile.get("website_url")
     if re.search(r"\bcity\b", description):
-        location = str(profile.get("location") or "")
+        location = str(profile.get("preferred_location") or profile.get("location") or "")
         return location.split(",", 1)[0].strip() if location else None
     if re.search(r"\bcountry\b", description) and not re.search(r"(?:code|dial)", description):
         location = str(profile.get("location") or "")
@@ -594,13 +671,21 @@ def _country_code_answer(field: dict, profile: dict) -> str | None:
     ).casefold()
     if not re.search(r"(?:country.*(?:code|dial)|(?:code|dial).*(?:country|phone))", description):
         return None
-    phone = str(profile.get("phone") or "")
-    match = re.match(r"^\s*\+(\d{1,3})", phone)
-    if match:
-        dialing_code = match.group(1)
-        location = str(profile.get("location") or "").casefold()
-        country = str(profile.get("country") or "").casefold()
-        if dialing_code == "91" and ("india" in location or "india" in country or not country):
+    explicit_code = str(
+        profile.get("phone_country_code") or profile.get("country_code") or ""
+    ).strip()
+    phone = str(profile.get("phone") or "").strip()
+    explicit_match = re.search(r"\+?(\d{1,3})", explicit_code)
+    phone_digits = re.sub(r"\D", "", phone)
+    if explicit_match:
+        dialing_code = explicit_match.group(1)
+    elif phone.startswith("+91") and len(phone_digits) >= 12:
+        dialing_code = "91"
+    else:
+        match = re.match(r"^\s*\+(\d{1,3})(?:\D|$)", phone)
+        dialing_code = match.group(1) if match else None
+    if dialing_code:
+        if dialing_code == "91":
             return "India (+91)"
         return f"+{dialing_code}"
 
@@ -615,16 +700,26 @@ def _country_code_option_match(options: list[dict], answer: str) -> dict | None:
     answer_digits = re.sub(r"\D", "", answer)
     if not answer_digits:
         return None
+    answer_is_india = answer_digits == "91" and "india" in answer.casefold()
     for option in options:
         label = str(option.get("label") or "")
         value = str(option.get("value") or "")
         option_digits = re.sub(r"\D", "", f"{label} {value}")
         if option_digits == answer_digits or option_digits.endswith(answer_digits):
             return option
+        if answer_is_india and "india" in f"{label} {value}".casefold():
+            return option
     return None
 
 
 def _experience_parts(profile: dict) -> tuple[str | None, str | None]:
+    years = profile.get("experience_years")
+    months = profile.get("experience_months")
+    if years is not None or months is not None:
+        years_value = str(years).strip() if years is not None else None
+        months_value = str(months).strip() if months is not None else None
+        return years_value, months_value
+
     value = profile.get("total_experience")
     if not isinstance(value, str):
         value = profile.get("experience_years")
@@ -751,13 +846,24 @@ async def fill_safe(
             continue
         if field.get("kind") == "custom_dropdown":
             continue
+        locator = _field_locator(page, field)
+        if _is_referral_field(field):
+            try:
+                if await locator.is_visible() and await locator.is_enabled():
+                    await _fill_text_control(page, locator, "")
+                    if not await _safe_input_value(locator):
+                        deterministic_filled.append(
+                            {"index": field["index"], "label": field["label"]}
+                        )
+            except PlaywrightError:
+                pass
+            continue
         answer = _basic_profile_answer(field, profile)
         country_code_answer = _country_code_answer(field, profile)
         if country_code_answer:
             answer = country_code_answer
         if not isinstance(answer, str) or not answer.strip():
             continue
-        locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
         try:
@@ -770,7 +876,8 @@ async def fill_safe(
                 if not await _select_native_option_reliably(locator, option, page):
                     continue
             else:
-                if await _safe_input_value(locator):
+                existing = await _safe_input_value(locator)
+                if existing and not _is_linkedin_field(field):
                     continue
                 if re.search(r"\b(?:phone|telephone|mobile)\b",
                              " ".join(str(field.get(key) or "") for key in ("label","name","placeholder")), re.I):
@@ -857,7 +964,14 @@ async def fill_safe(
         locator = _field_locator(page, field)
         if not await locator.is_visible() or not await locator.is_enabled():
             continue
-        if field.get("kind") != "custom_dropdown" and await _safe_input_value(locator):
+        if _is_referral_field(field):
+            try:
+                await _fill_text_control(page, locator, "")
+            except PlaywrightError:
+                pass
+            continue
+        existing = await _safe_input_value(locator)
+        if field.get("kind") != "custom_dropdown" and existing and not _is_linkedin_field(field):
             continue
         if field.get("kind") == "custom_dropdown":
             options = field.get("options", [])

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 from backend.browser.fill import (
     _format_phone,
     FIELD_SELECTOR,
+    _field_locator,
     _select_option_match,
     _fill_verified_radio_answers,
     _fill_verified_checkbox_answers,
@@ -85,6 +86,36 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
         self.assertEqual(_format_phone("919030226941", field), "9030226941")
         self.assertEqual(_format_phone("+44 7700 900123", field), "7700900123")
         self.assertEqual(_format_phone("0044 7700 900123", field), "7700900123")
+        self.assertEqual(_format_phone("+919030226941", field), "9030226941")
+
+    def test_country_code_answer_uses_supporting_country_code_and_matches_india_label(self):
+        from backend.browser.fill import (
+            _country_code_answer,
+            _country_code_option_match,
+        )
+
+        field = {"label": "Phone country code", "tag": "select"}
+        options = [
+            {"label": "United States", "value": "US"},
+            {"label": "India", "value": "IN"},
+        ]
+        answer = _country_code_answer(
+            field,
+            {"phone": "9030226941", "phone_country_code": "+91"},
+        )
+
+        self.assertEqual(answer, "India (+91)")
+        self.assertEqual(_country_code_option_match(options, answer), options[1])
+
+    def test_country_code_answer_reads_compact_indian_phone_prefix(self):
+        from backend.browser.fill import _country_code_answer
+
+        answer = _country_code_answer(
+            {"label": "Country calling code"},
+            {"phone": "+919030226941", "country": "United States"},
+        )
+
+        self.assertEqual(answer, "India (+91)")
 
     def setUp(self):
         self.fields = [
@@ -187,6 +218,50 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
             )
         )
 
+    def test_referral_field_is_not_filled_from_candidate_name(self):
+        reviewed_profile = {
+            "full_name": "Jordan Avery",
+            "email": "jordan@example.com",
+        }
+        field = {
+            "label": "Referral full name",
+            "name": "referral",
+            "context": "If you were referred by someone",
+        }
+
+        self.assertTrue(_field_is_excluded(field))
+        self.assertIsNone(_direct_profile_value(field, reviewed_profile))
+
+    def test_open_ended_screening_answer_requires_resume_evidence(self):
+        field = {
+            "index": 0,
+            "tag": "textarea",
+            "label": "What makes you the right hire for this position?",
+            "context": "Briefly describe your qualifications",
+            "options": [],
+        }
+        source = "Python, FastAPI, PostgreSQL and production API integration."
+        answer = "I bring production Python and FastAPI experience building APIs and integrating databases."
+
+        accepted = validate_suggestions(
+            [field],
+            [{"index": 0, "value": answer, "evidence": source}],
+            source,
+        )
+
+        self.assertEqual(accepted, {0: answer})
+
+    def test_experience_parts_use_separate_profile_years_and_months(self):
+        from backend.browser.fill import _experience_parts
+
+        self.assertEqual(
+            _experience_parts({
+                "experience_years": "2",
+                "experience_months": "0",
+            }),
+            ("2", "0"),
+        )
+
     def test_normalizes_model_answer_object_for_most_recent_employer(self):
         suggestions = _normalize_model_suggestions(
             {
@@ -281,6 +356,23 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
             )
 
         self.assertEqual(answers, {0: "jordan@example.com"})
+
+
+class FieldLocatorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_uuid_field_id_is_an_exact_attribute_locator(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            try:
+                page = await browser.new_page()
+                field_id = "9a920866-0062-4050-a160-561c2059165c"
+                await page.set_content(f'<input id="{field_id}">')
+
+                locator = _field_locator(page, {"id": field_id})
+
+                self.assertEqual(await locator.count(), 1)
+                self.assertTrue(await locator.is_visible())
+            finally:
+                await browser.close()
 
 
 class VoluntaryRadioFillTests(unittest.IsolatedAsyncioTestCase):
@@ -521,6 +613,7 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                        <input id="website">
                    </label>"""
             )
+            await page.locator("#linkedin").fill("SprintPark Solutions")
             fields = await inspect(page)
             profile = {
                 "linkedin_url": "https://linkedin.com/in/candidate",
@@ -552,6 +645,38 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
                 await page.locator("#website").input_value(),
                 "https://candidate.example",
             )
+            await browser.close()
+
+    async def test_referral_field_is_cleared_instead_of_filled_from_candidate(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<label>If you were referred by someone, share their full name
+                       <input id="referral">
+                   </label>"""
+            )
+            await page.locator("#referral").fill("Ganesh Akhila")
+            fields = await inspect(page)
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                await fill_safe(
+                    page,
+                    fields,
+                    "",
+                    {"full_name": "Ganesh Akhila"},
+                )
+
+            self.assertEqual(await page.locator("#referral").input_value(), "")
             await browser.close()
 
     async def test_country_code_and_experience_dropdowns_use_profile_facts(self):

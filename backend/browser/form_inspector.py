@@ -379,6 +379,43 @@ async def accept_cookie_consent(page: Page) -> bool:
         except PlaywrightError:
             if page.is_closed():
                 return False
+    if accepted:
+        return True
+
+    for frame in page.frames:
+        try:
+            controls = frame.locator(
+                'button, [role="button"], a, input[type="button"], input[type="submit"]'
+            )
+            for index in range(await controls.count()):
+                locator = controls.nth(index)
+                try:
+                    if not await locator.is_visible():
+                        continue
+                    text = (
+                        await locator.inner_text(timeout=1000)
+                        or await locator.get_attribute("aria-label")
+                        or await locator.get_attribute("value")
+                        or ""
+                    )
+                except PlaywrightError:
+                    continue
+                if re.search(
+                    r"\b(?:accept|allow)\s+(?:all\s+)?cookies?\b|"
+                    r"\b(?:accept|allow)\s+(?:and\s+)?continue\b|"
+                    r"^(?:accept|allow|agree|i\s+agree)$",
+                    text,
+                    re.I,
+                ):
+                    try:
+                        await locator.click(timeout=3000)
+                        await page.wait_for_timeout(300)
+                        return True
+                    except PlaywrightError:
+                        continue
+        except PlaywrightError:
+            if page.is_closed():
+                return False
     return accepted
 
 
@@ -758,6 +795,8 @@ async def has_login_failure(page: Page) -> bool:
         r"\b(?:"
         r"invalid (?:email|password|credentials|username|login)|"
         r"incorrect (?:email|password|credentials|username)|"
+        r"(?:email|username|user id|password)(?:\s+or\s+(?:email|username|password))*"
+        r"(?:\s+may\s+be)?\s+incorrect|"
         r"email or password is (?:not right|incorrect|wrong)|"
         r"account (?:not found|does not exist|is not registered)|"
         r"user (?:not found|does not exist|is not registered)|"
@@ -815,6 +854,57 @@ async def click_forgot_password_action(page: Page) -> bool:
             return True
         except PlaywrightError:
             pass
+    return False
+
+
+async def fill_password_recovery_email(page: Page, email: str) -> bool:
+    if page.is_closed() or not email:
+        return False
+    inputs = page.locator(
+        'input[type="email"]:visible, input[autocomplete="email"]:visible, '
+        'input[autocomplete="username"]:visible'
+    )
+    for index in range(await inputs.count()):
+        locator = inputs.nth(index)
+        try:
+            await locator.fill(email)
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            await locator.dispatch_event("blur")
+            if (await locator.input_value()).strip() == email:
+                return True
+        except PlaywrightError:
+            continue
+    return False
+
+
+async def submit_password_recovery(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    pattern = re.compile(
+        r"\b(?:send (?:a )?(?:verification |reset )?(?:code|link)|"
+        r"send code|continue|next|reset password|recover password|submit)\b",
+        re.I,
+    )
+    for role in ("button", "link"):
+        locator = page.get_by_role(role, name=pattern)
+        for index in range(await locator.count()):
+            candidate = locator.nth(index)
+            try:
+                if await candidate.is_visible() and await candidate.is_enabled():
+                    await candidate.click(timeout=5000)
+                    await page.wait_for_timeout(1500)
+                    return True
+            except PlaywrightError:
+                continue
+    try:
+        submit = page.locator('input[type="submit"]:visible')
+        if await submit.count():
+            await submit.first.click(timeout=5000)
+            await page.wait_for_timeout(1500)
+            return True
+    except PlaywrightError:
+        pass
     return False
 
 

@@ -144,8 +144,14 @@ function App() {
   const [adminUsers, setAdminUsers] = useState([]);
   const [adminCandidates, setAdminCandidates] = useState([]);
   const [auditEvents, setAuditEvents] = useState([]);
+  const [teamLeaderDashboard, setTeamLeaderDashboard] = useState(null);
+  const [adminApplications, setAdminApplications] = useState([]);
   const [staffForm, setStaffForm] = useState({ name: '', email: '', password: '', role: 'employee' });
   const [assignmentForm, setAssignmentForm] = useState({ employee_id: '', candidate_id: '' });
+  const [teamLeaderAssignment, setTeamLeaderAssignment] = useState({
+    employee_id: '',
+    team_leader_id: '',
+  });
   const [name, setName] = useState('');
   const [candidateName, setCandidateName] = useState('');
   const [firstName, setFirstName] = useState('');
@@ -159,6 +165,7 @@ function App() {
   const [profile, setProfile] = useState(null);
   const [urls, setUrls] = useState(['']);
   const [batch, setBatch] = useState(null);
+  const [batchStatus, setBatchStatus] = useState(null);
   const [apps, setApps] = useState([]);
   const [candidates, setCandidates] = useState([]);
   const [assignedCandidates, setAssignedCandidates] = useState([]);
@@ -266,16 +273,23 @@ function App() {
 
   async function refreshAdminData() {
     try {
-      const [users, candidateData, auditData] = await Promise.all([
+      const [users, candidateData, auditData, applicationData] = await Promise.all([
         api('/admin/users'),
         api('/admin/candidates'),
         api('/admin/audit?limit=100'),
+        api('/admin/applications'),
       ]);
       setAdminUsers(users.users);
       setAdminCandidates(candidateData.candidates);
       setAuditEvents(auditData.events);
+      setAdminApplications(applicationData.applications);
     } catch (error) {
       setMessage(error.message);
+    }
+
+    async function refreshTeamLeaderDashboard() {
+      const data = await api('/team-leader/dashboard');
+      setTeamLeaderDashboard(data);
     }
   }
 
@@ -297,6 +311,15 @@ function App() {
       await refreshAdminData();
     } catch (error) {
       setMessage(error.message);
+    }
+
+    async function assignTeamLeader() {
+      await api('/admin/team-leaders/assign', {
+        method: 'POST',
+        body: JSON.stringify(teamLeaderAssignment),
+      });
+      setMessage('Team leader assignment updated.');
+      await refreshAdminData();
     }
   }
 
@@ -369,6 +392,8 @@ function App() {
         await Promise.all([refreshCandidates(displayName), refreshAssignedCandidates()]);
       } else if (session.role === 'candidate') {
         await refreshCandidateDashboard();
+      } else if (session.role === 'team_leader') {
+        await refreshTeamLeaderDashboard();
       } else if (session.role === 'admin' || session.role === 'super_admin') {
         await refreshAdminData();
       }
@@ -411,12 +436,25 @@ function App() {
           refreshAssignedCandidates();
         } else if (session.role === 'candidate') {
           refreshCandidateDashboard();
+        } else if (session.role === 'team_leader') {
+          refreshTeamLeaderDashboard();
         } else if (session.role === 'admin' || session.role === 'super_admin') {
           refreshAdminData();
         }
       })
       .catch((error) => { if (error.status !== 401) setMessage(error.message); });
   }, []);
+
+  useEffect(() => {
+    if (!loggedIn) return undefined;
+    const refresh = () => {
+      if (role === 'team_leader') refreshTeamLeaderDashboard();
+      if (role === 'admin' || role === 'super_admin') refreshAdminData();
+      if (role === 'candidate') refreshCandidateDashboard();
+    };
+    const interval = window.setInterval(refresh, 15000);
+    return () => window.clearInterval(interval);
+  }, [loggedIn, role]);
 
   async function logout() {
     try { await api('/session/logout', { method: 'POST' }); } catch (error) { setMessage(error.message); }
@@ -498,6 +536,7 @@ function App() {
       const data = await api(`/applications/batch/${id}`);
       setApps(data.applications);
       setBatch(id);
+      setBatchStatus(data.overall_status || 'Processing');
     } catch (error) {
       setMessage(error.message);
     }
@@ -523,9 +562,22 @@ function App() {
         body: JSON.stringify({ candidate_id: selectedCandidateId, resume_id: resume, supporting_document_id: supportingDocument, urls: jobUrls }),
       });
       setBatch(data.batch_id);
+      setBatchStatus(data.status || 'Processing');
       await refresh(data.batch_id);
       await refreshCandidates();
-      setMessage('Opened a fresh Playwright page for each job URL. Review the form; unknown fields and submission are left to you.');
+      const skipped = [];
+      if (data.duplicate_url_count) {
+        skipped.push(`${data.duplicate_url_count} duplicate link${data.duplicate_url_count === 1 ? '' : 's'} skipped`);
+      }
+      const emptyUrlCount = urls.length - jobUrls.length;
+      if (emptyUrlCount) {
+        skipped.push(`${emptyUrlCount} empty URL field${emptyUrlCount === 1 ? '' : 's'} ignored`);
+      }
+      setMessage(
+        `Queued ${data.total_applications} unique application${data.total_applications === 1 ? '' : 's'} from ${jobUrls.length} non-empty link${jobUrls.length === 1 ? '' : 's'}. ` +
+        `${skipped.length ? `${skipped.join('; ')}. ` : ''}` +
+        'Pages run sequentially; a manual step on one application will not block the remaining links.',
+      );
     } catch (error) {
       setMessage(error.message);
     } finally {
@@ -550,7 +602,8 @@ function App() {
   if (!loggedIn) {
     return (
       <div className="login-centered">
-        <div className="login-card">
+        <div className="login-shell">
+          <div className="login-card">
           {/* Logo mark */}
           <div className="login-logo">
             <div className="login-logo-icon"><Icons.Logo /></div>
@@ -567,6 +620,20 @@ function App() {
               Employee
             </button>
             <button
+              className={`login-tab${authMode === 'team_leader' ? ' active' : ''}`}
+              type="button"
+              onClick={() => { setAuthMode('team_leader'); setRegisteringCandidate(false); setMessage(''); }}
+            >
+              Team Leader
+            </button>
+            <button
+              className={`login-tab${authMode === 'admin' ? ' active' : ''}`}
+              type="button"
+              onClick={() => { setAuthMode('admin'); setRegisteringCandidate(false); setMessage(''); }}
+            >
+              Admin
+            </button>
+            <button
               className={`login-tab${authMode === 'candidate' ? ' active' : ''}`}
               type="button"
               onClick={() => { setAuthMode('candidate'); setMessage(''); }}
@@ -577,10 +644,15 @@ function App() {
 
           {/* Title */}
           <h2 className="login-title">
-            {authMode === 'employee'
+            {authMode === 'employee' || authMode === 'team_leader' || authMode === 'admin'
               ? 'Welcome back'
               : registeringCandidate ? 'Create account' : 'Sign in'}
           </h2>
+          <p className="login-subtitle">
+            {authMode === 'candidate' && registeringCandidate
+              ? 'Create your candidate account to continue.'
+              : 'Sign in to continue to your account.'}
+          </p>
 
           {/* Form */}
           <form className="login-form" autoComplete="off" onSubmit={(e) => { e.preventDefault(); login(); }}>
@@ -602,7 +674,7 @@ function App() {
               <input type="password"
                 autoComplete={registeringCandidate ? 'new-password' : 'current-password'}
                 minLength={authMode === 'candidate' && registeringCandidate ? MIN_PASSWORD_LENGTH : undefined}
-                maxLength={1024} placeholder="••••••••"
+                maxLength={1024} placeholder="Enter your password"
                 value={password} onChange={(e) => setPassword(e.target.value)} required />
             </label>
 
@@ -614,21 +686,30 @@ function App() {
 
           {/* Secondary actions */}
           <div className="login-footer-actions">
-            {authMode === 'employee' ? (
+            {authMode === 'employee' || authMode === 'team_leader' ? (
               <button type="button" className="login-ghost"
                 onClick={() => { setEmail('demo@example.com'); setPassword('DemoPass123!'); setMessage(''); }}>
                 Use demo credentials
               </button>
-            ) : (
+            ) : authMode === 'candidate' ? (
               <button type="button" className="login-ghost"
                 onClick={() => { setRegisteringCandidate(!registeringCandidate); setMessage(''); }}>
                 {registeringCandidate ? 'Already have an account? Sign in' : "Don't have an account? Register"}
               </button>
+            ) : (
+              <p className="login-admin-note">Administrator access is limited to authorized accounts.</p>
             )}
           </div>
+          </div>
+
+          <section className="login-showcase" aria-label="Job Application Assistant">
+            <span className="login-showcase-eyebrow">SMARTER APPLICATION WORKFLOW</span>
+            <h2>Your next role starts here.</h2>
+            <p>Build your profile, automate job applications, and track every submission in one workspace.</p>
+          </section>
         </div>
 
-        {message && <aside>{message}</aside>}
+        {message && <aside className="login-feedback">{message}</aside>}
       </div>
     );
   }
@@ -674,6 +755,7 @@ function App() {
                   <label>Role
                     <select value={staffForm.role} onChange={(e) => setStaffForm({ ...staffForm, role: e.target.value })}>
                       <option value="employee">Employee</option>
+                      <option value="team_leader">Team leader</option>
                       <option value="admin">Admin</option>
                     </select>
                   </label>
@@ -684,6 +766,52 @@ function App() {
               </form>
             </div>
           )}
+
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">Assign employee to team leader</h2>
+                <p className="card-subtitle">Define organizational scope for team dashboards.</p>
+              </div>
+            </div>
+            <form onSubmit={(e) => { e.preventDefault(); assignTeamLeader(); }}>
+              <div className="form-row">
+                <label>Employee
+                  <select
+                    value={teamLeaderAssignment.employee_id}
+                    required
+                    onChange={(e) => setTeamLeaderAssignment({
+                      ...teamLeaderAssignment,
+                      employee_id: e.target.value,
+                    })}
+                  >
+                    <option value="">Select employee</option>
+                    {adminUsers.filter((u) => u.role === 'employee').map((u) => (
+                      <option key={u.user_id} value={u.user_id}>{u.display_name}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>Team leader
+                  <select
+                    value={teamLeaderAssignment.team_leader_id}
+                    required
+                    onChange={(e) => setTeamLeaderAssignment({
+                      ...teamLeaderAssignment,
+                      team_leader_id: e.target.value,
+                    })}
+                  >
+                    <option value="">Select team leader</option>
+                    {adminUsers.filter((u) => u.role === 'team_leader').map((u) => (
+                      <option key={u.user_id} value={u.user_id}>{u.display_name}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="form-actions">
+                <button type="submit">Assign</button>
+              </div>
+            </form>
+          </div>
 
           {/* Assign candidate */}
           <div className="card">
@@ -753,6 +881,28 @@ function App() {
             </ul>
           </div>
 
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">Company application records</h2>
+                <p className="card-subtitle">{adminApplications.length} centralized records</p>
+              </div>
+            </div>
+            <table className="data-table">
+              <thead><tr><th>Application</th><th>Candidate</th><th>Status</th><th>Updated</th></tr></thead>
+              <tbody>
+                {adminApplications.slice(0, 100).map((application) => (
+                  <tr key={application.application_id}>
+                    <td>{application.application_id}</td>
+                    <td>{application.candidate_id}</td>
+                    <td>{application.application_status || 'Unknown'}</td>
+                    <td>{application.updated_at ? new Date(application.updated_at).toLocaleString() : '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
           {/* Audit log */}
           <div className="card">
             <div className="card-header">
@@ -776,6 +926,68 @@ function App() {
           </div>
         </main>
         {message && <aside>{message}</aside>}
+      </div>
+    );
+  }
+
+  if (role === 'team_leader') {
+    const candidates = teamLeaderDashboard?.candidates || [];
+    const applications = teamLeaderDashboard?.applications || [];
+    const statusCounts = teamLeaderDashboard?.status_counts || {};
+    return (
+      <div className="app-shell">
+        <Sidebar name={name} role={role} onLogout={logout} activePage="team-leader" />
+        <main className="main-content">
+          <div className="page-header">
+            <div className="page-eyebrow"><Icons.Candidates /> Team leadership</div>
+            <h1>Team Leader Dashboard</h1>
+            <p>Existing candidates and applications for employees assigned to your team.</p>
+          </div>
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">Team summary</h2>
+                <p className="card-subtitle">
+                  {candidates.length} candidates · {applications.length} applications
+                </p>
+              </div>
+              <button className="button-secondary btn-sm" onClick={refreshTeamLeaderDashboard}>
+                <Icons.Refresh /> Refresh
+              </button>
+            </div>
+            <div className="form-row">
+              {Object.entries(statusCounts).map(([status, count]) => (
+                <div key={status} className="card" style={{ margin: 0 }}>
+                  <strong>{count}</strong>
+                  <div className="card-subtitle">{status}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title">Team candidates</h2>
+            </div>
+            <table className="data-table">
+              <thead><tr><th>Candidate</th><th>Email</th><th>Employee</th><th>Applications</th></tr></thead>
+              <tbody>
+                {candidates.map((candidate) => {
+                  const count = applications.filter(
+                    (application) => application.candidate_id === candidate.candidate_id,
+                  ).length;
+                  return (
+                    <tr key={candidate.candidate_id}>
+                      <td>{(candidate.structured_profile || {}).full_name || candidate.candidate_id}</td>
+                      <td>{candidate.email || '-'}</td>
+                      <td>{candidate.employee_name || candidate.employee_id}</td>
+                      <td>{count}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </main>
       </div>
     );
   }
@@ -1193,7 +1405,11 @@ function App() {
                   <div className="step-badge">03</div>
                   <div>
                     <h2>Application progress</h2>
-                    <p>Review each opened page and complete the form manually.</p>
+                    <p>
+                      {batchStatus === 'Waiting for candidate'
+                      ? `${apps.filter((application) => ['Opened for manual entry', 'Requires manual intervention', 'Waiting for manual consent', 'Waiting for manual login'].includes(application.application_status)).length} application(s) need a manual step; the other links continue sequentially.`
+                        : `Batch status: ${batchStatus || 'Processing'}. Job pages are handled one at a time.`}
+                    </p>
                   </div>
                   <button className="button-secondary btn-sm" onClick={() => refresh()}>
                     <Icons.Refresh /> Refresh
@@ -1338,6 +1554,7 @@ function Sidebar({ name, role, activePage, onLogout, onNavigate }) {
   const isEmployee = role === 'employee';
   const isCandidate = role === 'candidate';
   const isAdmin = role === 'admin' || role === 'super_admin';
+  const isTeamLeader = role === 'team_leader';
 
   return (
     <aside style={{ all: 'unset' }}>
@@ -1373,6 +1590,14 @@ function Sidebar({ name, role, activePage, onLogout, onNavigate }) {
               <div className="sidebar-label">Your account</div>
               <button className="nav-link active">
                 <Icons.User /> My account
+              </button>
+            </>
+          )}
+          {isTeamLeader && (
+            <>
+              <div className="sidebar-label">Team leadership</div>
+              <button className="nav-link active">
+                <Icons.Candidates /> Team dashboard
               </button>
             </>
           )}
