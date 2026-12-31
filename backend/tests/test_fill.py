@@ -18,6 +18,7 @@ from playwright.async_api import async_playwright
 from backend.services.field_mapper import (
     _direct_profile_value,
     _field_is_excluded,
+    _field_requires_generated_answer,
     _normalize_model_suggestions,
     _openai_json,
     map_fields_with_openai,
@@ -117,6 +118,23 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
 
         self.assertEqual(answer, "India (+91)")
 
+    def test_phone_number_context_does_not_override_the_phone_field(self):
+        from backend.browser.fill import _country_code_answer
+
+        profile = {
+            "phone": "+91 9030226941",
+            "phone_country_code": "+91",
+        }
+        field = {
+            "label": "Mobile phone",
+            "name": "mobile_phone",
+            "type": "tel",
+            "context": "Phone country code and mobile phone",
+        }
+
+        self.assertIsNone(_country_code_answer(field, profile))
+        self.assertEqual(_format_phone(profile["phone"], field), "9030226941")
+
     def setUp(self):
         self.fields = [
             {"index": 0, "label": "Applicant name", "tag": "input"},
@@ -208,6 +226,22 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
             "Software Engineer",
         )
 
+    def test_degree_and_institution_fields_use_separate_education_facts(self):
+        profile = {
+            "education": [
+                "MSc Computer Science | Example University | 2020-2022",
+            ],
+        }
+
+        self.assertEqual(
+            _direct_profile_value({"label": "Degree"}, profile),
+            "MSc Computer Science",
+        )
+        self.assertEqual(
+            _direct_profile_value({"label": "University"}, profile),
+            "Example University",
+        )
+
     def test_sensitive_field_names_with_underscores_are_excluded(self):
         self.assertTrue(
             _field_is_excluded(
@@ -251,6 +285,51 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
 
         self.assertEqual(accepted, {0: answer})
 
+    def test_cover_letter_is_personalized_and_not_copied_from_project_description(self):
+        field = {
+            "index": 0,
+            "tag": "textarea",
+            "label": "Cover Letter",
+            "options": [],
+        }
+        project_description = (
+            "Automated interview emails, AI-based feedback analysis to support "
+            "round-wise hiring decisions, and offer letter delivery."
+        )
+        profile = {"projects": [project_description]}
+        self.assertTrue(_field_requires_generated_answer(field))
+        self.assertIsNone(_direct_profile_value(field, profile))
+        self.assertEqual(
+            validate_suggestions(
+                [field],
+                [{
+                    "index": 0,
+                    "value": project_description,
+                    "evidence": project_description,
+                }],
+                project_description,
+            ),
+            {},
+        )
+
+        evidence = (
+            "Built a Python-based interview workflow and performed resume analysis "
+            "to support hiring decisions."
+        )
+        answer = (
+            "I built a Python-based interview workflow and analyzed resumes to "
+            "support hiring decisions. My experience with automation and data "
+            "analysis would help me contribute to your hiring team."
+        )
+        self.assertEqual(
+            validate_suggestions(
+                [field],
+                [{"index": 0, "value": answer, "evidence": evidence}],
+                evidence,
+            ),
+            {0: answer},
+        )
+
     def test_experience_parts_use_separate_profile_years_and_months(self):
         from backend.browser.fill import _experience_parts
 
@@ -260,6 +339,37 @@ class LLMFieldMappingValidationTests(unittest.TestCase):
                 "experience_months": "0",
             }),
             ("2", "0"),
+        )
+
+    def test_calendar_years_are_not_used_as_years_of_experience(self):
+        from backend.browser.fill import (
+            _basic_profile_answer,
+            _experience_profile_answer,
+        )
+
+        field = {
+            "index": 0,
+            "label": "Years of Experience",
+            "tag": "input",
+        }
+        profile = {
+            "experience_years": "2024",
+            "experience_months": "2026",
+        }
+
+        self.assertIsNone(_experience_profile_answer(field, profile))
+        self.assertIsNone(_basic_profile_answer(field, profile))
+        self.assertEqual(
+            validate_suggestions(
+                [field],
+                [{
+                    "index": 0,
+                    "value": "2024",
+                    "evidence": "Employment dates 2024-2026",
+                }],
+                "Employment dates 2024-2026",
+            ),
+            {},
         )
 
     def test_normalizes_model_answer_object_for_most_recent_employer(self):
@@ -725,6 +835,65 @@ class ResumeUploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await page.locator("#countryCode").input_value(), "+91")
             self.assertEqual(await page.locator("#years").input_value(), "2")
             self.assertEqual(await page.locator("#months").input_value(), "0")
+            await browser.close()
+
+    async def test_fill_safe_expands_experience_and_education_sections(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<fieldset id="experience">
+                    <legend>Work experience</legend>
+                    <button type="button" aria-label="Add">+</button>
+                    <div class="entries"></div>
+                   </fieldset>
+                   <fieldset id="education">
+                    <legend>Education</legend>
+                    <button type="button" aria-label="Add">+</button>
+                    <div class="entries"></div>
+                   </fieldset>
+                   <script>
+                    document.querySelectorAll('fieldset').forEach(section => {
+                      section.querySelector('button').addEventListener('click', () => {
+                        const entries = section.querySelector('.entries');
+                        entries.innerHTML = section.id === 'experience'
+                          ? '<label>Experience details<textarea name="experience"></textarea></label>'
+                          : '<label>Highest Education<input name="education"></label>';
+                      });
+                    });
+                   </script>"""
+            )
+            fields = await inspect(page)
+            profile = {
+                "experience": [
+                    "Software Engineer | Northstar Systems | 2023-Present",
+                ],
+                "education": [
+                    "MSc Computer Science | Example University",
+                ],
+            }
+
+            with (
+                patch(
+                    "backend.browser.fill.map_fields_with_openai_vision",
+                    new=AsyncMock(return_value={}),
+                ),
+                patch(
+                    "backend.browser.fill.map_fields_with_openai",
+                    new=AsyncMock(return_value={}),
+                ),
+            ):
+                filled = await fill_safe(page, fields, "", profile)
+
+            self.assertEqual(
+                await page.locator('textarea[name="experience"]').input_value(),
+                profile["experience"][0],
+            )
+            self.assertEqual(
+                await page.locator('input[name="education"]').input_value(),
+                profile["education"][0],
+            )
+            self.assertEqual(len(filled), 2)
             await browser.close()
 
     async def test_expected_salary_uses_profile_ctc(self):

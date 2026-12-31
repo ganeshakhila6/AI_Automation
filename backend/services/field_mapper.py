@@ -75,6 +75,10 @@ def _field_description(field: dict) -> str:
     )
 
 
+def _is_cover_letter_field(field: dict) -> bool:
+    return bool(re.search(r"\bcover\s*letter\b", _field_description(field)))
+
+
 def _field_is_excluded(field: dict) -> bool:
     description = _field_description(field)
     return any(
@@ -88,7 +92,7 @@ def _field_is_excluded(field: dict) -> bool:
 
 def _direct_profile_value(field: dict, profile: dict) -> str | None:
     description = _field_description(field)
-    if re.search(r"\breferr(?:al|ed|er)\b", description):
+    if _is_cover_letter_field(field) or re.search(r"\breferr(?:al|ed|er)\b", description):
         return None
     if re.search(r"\b(?:experience|years?\s+of\s+experience)\b", description):
         total_experience = profile.get("total_experience") or profile.get("experience_years")
@@ -99,9 +103,15 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
                 return months_match.group(1) if months_match else ("0" if years_match else None)
             if re.search(r"\byears?\b", description) and years_match:
                 years = float(years_match.group(1))
-                return str(int(years)) if years.is_integer() else str(years)
+                answer = str(int(years)) if years.is_integer() else str(years)
+                if _is_calendar_year_experience_value(field, answer):
+                    return None
+                return answer
             if re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", total_experience):
-                return total_experience.strip()
+                answer = total_experience.strip()
+                if _is_calendar_year_experience_value(field, answer):
+                    return None
+                return answer
     if re.search(r"\blinkedin\b", description):
         value = profile.get("linkedin_url")
         if isinstance(value, str) and value.strip():
@@ -205,7 +215,27 @@ def _direct_profile_value(field: dict, profile: dict) -> str | None:
             return ", ".join(str(skill) for skill in skills[:20])
     if re.search(r"\b(?:education|degree|qualification|university|college|institution)\b", description):
         if isinstance(education, list) and education:
-            return education[0]
+            row = next(
+                (item.strip() for item in education if isinstance(item, str) and item.strip()),
+                "",
+            )
+            parts = [
+                part.strip()
+                for part in re.split(r"\s*\|\s*|\t+", row)
+                if part.strip()
+            ]
+            institution = next(
+                (
+                    part for part in parts
+                    if re.search(r"\b(?:university|college|institution|institute|school)\b", part, re.I)
+                ),
+                None,
+            )
+            if re.search(r"\b(?:university|college|institution|institute|school)\b", description):
+                return institution
+            if re.search(r"\b(?:degree|qualification|program|major|field of study)\b", description):
+                return next((part for part in parts if part != institution), row) or None
+            return row or None
     if re.search(r"\b(?:projects?|portfolio)\b", description):
         if isinstance(projects, list) and projects:
             return projects[0]
@@ -269,8 +299,24 @@ def _has_exact_evidence(value: str, evidence: str, source: str) -> bool:
     return overlap >= 0.5
 
 
+def _is_calendar_year_experience_value(field: dict, value: str) -> bool:
+    description = _field_description(field)
+    return bool(
+        re.search(r"\bexperience\b", description)
+        and re.search(r"\byears?\b", description)
+        and re.fullmatch(
+            r"(?:19|20)\d{2}(?:\s*(?:years?|yrs?))?",
+            value.strip(),
+            re.IGNORECASE,
+        )
+    )
+
+
 def _answer_fits_field(field: dict, value: str) -> bool:
-    if not EMPLOYER_FIELD_PATTERN.search(_field_description(field)):
+    description = _field_description(field)
+    if _is_calendar_year_experience_value(field, value):
+        return False
+    if not EMPLOYER_FIELD_PATTERN.search(description):
         return True
     return not (
         re.search(r"\b(?:19|20)\d{2}\b|\b(?:present|current)\b", value, re.IGNORECASE)
@@ -282,8 +328,8 @@ def _field_requires_generated_answer(field: dict) -> bool:
     description = _field_description(field)
     return bool(
         re.search(
-            r"\b(?:why|what makes|qualifies|qualification|motivation|"
-            r"describe|tell us|briefly|strengths?|contribution)\b",
+            r"\b(?:cover\s*letter|why|what makes|qualifies|qualification|"
+            r"motivation|describe|tell us|briefly|strengths?|contribution)\b",
             description,
         )
         and field.get("tag") in {"textarea", "input"}
@@ -332,6 +378,15 @@ def validate_suggestions(fields: list[dict], suggestions: object, source: str) -
             continue
 
         field = fields_by_index[index]
+        if _is_cover_letter_field(field):
+            normalized_evidence = evidence.strip().casefold()
+            normalized_answer = value.strip().casefold()
+            if (
+                len(value.strip()) < 80
+                or not re.search(r"\b(?:i|i'm|i’m|i've|i’ve|my|me)\b", value, re.I)
+                or normalized_answer == normalized_evidence
+            ):
+                continue
         if (
             _field_is_excluded(field)
             or len(value) > 2000
@@ -552,8 +607,11 @@ async def map_fields_with_openai(
         "return a short exact value copied from the resume/profile and an exact evidence "
         "quote that contains that value. For open-ended screening questions, generate a "
         "concise, truthful, role-specific answer supported by resume/profile evidence and "
-        "return that evidence as an exact quote. Leave fields blank if the match is ambiguous "
-        "or unsupported. Never fabricate experience, skills, or qualifications. Return only JSON "
+        "return that evidence as an exact quote. For a cover-letter field, write a concise "
+        "first-person letter based only on the candidate's documented experience and skills; "
+        "do not copy product, service, or company descriptions verbatim. Leave it blank if "
+        "there is no relevant candidate evidence. Leave other fields blank if the match is "
+        "ambiguous or unsupported. Never fabricate experience, skills, or qualifications. Return only JSON "
         'with this shape: {"answers":[{"index":0,"value":"exact text","evidence":"exact quote"}]}.'
     )
     try:
@@ -691,7 +749,10 @@ async def map_fields_with_openai_vision(
         "and visual position. Never guess protected traits or unsupported facts. For selects, "
         "choose only an exact option label or value from the supplied options. "
         "For open-ended screening questions, generate a concise, role-specific answer "
-        "supported by the resume/profile and provide an exact evidence quote. "
+        "supported by the resume/profile and provide an exact evidence quote. For a cover-letter "
+        "field, write a concise first-person letter based only on documented candidate experience "
+        "and skills; do not copy product, service, or company descriptions verbatim. Leave it blank "
+        "when there is no relevant candidate evidence. "
         "Resume upload fields are never filled from resume text. "
         'Return only JSON: {"answers":[{"index":0,"value":"exact text","evidence":"resume quote"}]}.'
     )

@@ -57,6 +57,50 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             controller.assert_awaited_once()
             await browser.close()
 
+    async def test_max_step_controller_result_falls_back_to_open_application_action(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<button type="button" onclick="
+                    document.body.innerHTML='<label>First name<input name=&quot;first_name&quot;></label>'
+                ">Apply Now</button>"""
+            )
+
+            with (
+                patch.object(
+                    form_inspector,
+                    "run_open_application_controller",
+                    new_callable=AsyncMock,
+                    return_value=ControllerResult(
+                        page=page,
+                        status="max_steps_reached",
+                    ),
+                ),
+                patch.object(
+                    form_inspector,
+                    "find_page_actions_with_openai_vision",
+                    new_callable=AsyncMock,
+                    return_value=[],
+                ),
+            ):
+                result = await form_inspector.open_application_form(
+                    page,
+                    profile={"full_name": "Avery Jordan"},
+                    resume_text="Avery Jordan",
+                )
+
+            self.assertTrue(
+                form_inspector.has_application_fields(
+                    await form_inspector.inspect(result)
+                )
+            )
+            self.assertEqual(
+                await result.locator('input[name="first_name"]').count(),
+                1,
+            )
+            await browser.close()
+
     async def test_central_controller_executes_and_verifies_structured_action(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)

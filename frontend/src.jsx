@@ -286,10 +286,14 @@ function App() {
     } catch (error) {
       setMessage(error.message);
     }
+  }
 
-    async function refreshTeamLeaderDashboard() {
+  async function refreshTeamLeaderDashboard() {
+    try {
       const data = await api('/team-leader/dashboard');
       setTeamLeaderDashboard(data);
+    } catch (error) {
+      setMessage(error.message);
     }
   }
 
@@ -312,14 +316,18 @@ function App() {
     } catch (error) {
       setMessage(error.message);
     }
+  }
 
-    async function assignTeamLeader() {
+  async function assignTeamLeader() {
+    try {
       await api('/admin/team-leaders/assign', {
         method: 'POST',
         body: JSON.stringify(teamLeaderAssignment),
       });
       setMessage('Team leader assignment updated.');
       await refreshAdminData();
+    } catch (error) {
+      setMessage(error.message);
     }
   }
 
@@ -697,7 +705,11 @@ function App() {
                 {registeringCandidate ? 'Already have an account? Sign in' : "Don't have an account? Register"}
               </button>
             ) : (
-              <p className="login-admin-note">Administrator access is limited to authorized accounts.</p>
+              <p className="login-admin-note">
+                To enable the first Super Admin, set <code>BOOTSTRAP_SUPER_ADMIN_EMAIL</code> and
+                {' '}<code>BOOTSTRAP_SUPER_ADMIN_PASSWORD</code> in the backend <code>.env</code>,
+                then restart the API. Credentials are never displayed here.
+              </p>
             )}
           </div>
           </div>
@@ -737,7 +749,7 @@ function App() {
                   <div className="card-icon"><Icons.User /></div>
                   <div>
                     <h2 className="card-title">Create staff account</h2>
-                    <p className="card-subtitle">Add an employee or admin to the system.</p>
+                    <p className="card-subtitle">Add an employee, team leader, or admin to the system.</p>
                   </div>
                 </div>
               </div>
@@ -942,6 +954,10 @@ function App() {
             <div className="page-eyebrow"><Icons.Candidates /> Team leadership</div>
             <h1>Team Leader Dashboard</h1>
             <p>Existing candidates and applications for employees assigned to your team.</p>
+          </div>
+          <div className="info-row">
+            Team Leader access is view-only. Contact an Admin to create accounts or assign candidates.
+            Candidates can create their own login from the Candidate sign-in tab.
           </div>
           <div className="card">
             <div className="card-header">

@@ -8,10 +8,16 @@ from playwright.async_api import Page
 
 from backend.services.field_mapper import (
     OpenAIError,
+    _direct_profile_value,
+    _is_calendar_year_experience_value,
     map_fields_with_openai,
     map_fields_with_openai_vision,
 )
-from backend.browser.form_inspector import accept_terms_checkboxes
+from backend.browser.form_inspector import (
+    accept_terms_checkboxes,
+    expand_profile_sections,
+    inspect,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +55,30 @@ def _is_referral_field(field: dict) -> bool:
 
 def _is_linkedin_field(field: dict) -> bool:
     return bool(re.search(r"\blinkedin\b", _field_text(field)))
+
+
+def _is_country_code_field(field: dict) -> bool:
+    direct = " ".join(
+        str(field.get(key) or "")
+        for key in ("label", "name", "placeholder", "autocomplete")
+    )
+    direct = re.sub(r"([a-z])([A-Z])", r"\1 \2", direct)
+    direct = re.sub(r"[_-]+", " ", direct).casefold()
+    pattern = re.compile(
+        r"\bcountry\b.*\b(?:code|dial(?:ing|ling)?)\b|"
+        r"\b(?:code|dial(?:ing|ling)?)\b.*\b(?:country|phone)\b"
+    )
+    if pattern.search(direct):
+        return True
+    if re.search(r"\b(?:phone|telephone|mobile|cell)\b", direct):
+        return False
+    context = re.sub(
+        r"([a-z])([A-Z])",
+        r"\1 \2",
+        str(field.get("context") or ""),
+    )
+    context = re.sub(r"[_-]+", " ", context).casefold()
+    return bool(pattern.search(context))
 
 
 async def _safe_input_value(locator) -> str:
@@ -207,8 +237,7 @@ def _format_phone(value: str, field: dict) -> str:
 
     digits = re.sub(r"\D", "", value)
     placeholder = str(field.get("placeholder") or "")
-    country_code_field = re.search(r"country.*(?:code|dial)|(?:code|dial).*country", description)
-    if country_code_field:
+    if _is_country_code_field(field):
         return value
 
     # Strip a dialing prefix (for example +91 or 91, +44 or 44) before
@@ -592,7 +621,7 @@ def _basic_profile_answer(field: dict, profile: dict) -> str | None:
         location = str(profile.get("location") or "")
         location_parts = [part.strip() for part in location.split(",") if part.strip()]
         return profile.get("country") or (location_parts[-1] if len(location_parts) >= 2 else None)
-    return None
+    return _direct_profile_value(field, profile)
 
 
 async def _fill_text_control(page: Page, locator, value: str) -> bool:
@@ -666,10 +695,7 @@ async def _verify_filled_field(
 
 
 def _country_code_answer(field: dict, profile: dict) -> str | None:
-    description = " ".join(
-        str(field.get(key) or "") for key in ("label", "name", "placeholder", "context")
-    ).casefold()
-    if not re.search(r"(?:country.*(?:code|dial)|(?:code|dial).*(?:country|phone))", description):
+    if not _is_country_code_field(field):
         return None
     explicit_code = str(
         profile.get("phone_country_code") or profile.get("country_code") or ""
@@ -744,7 +770,10 @@ def _experience_profile_answer(field: dict, profile: dict) -> str | None:
         if re.search(r"\bmonths?\b", description):
             return months or ("0" if years is not None else None)
         if re.search(r"\byears?\b", description) and years is not None:
-            return str(int(float(years))) if float(years).is_integer() else years
+            answer = str(int(float(years))) if float(years).is_integer() else years
+            if _is_calendar_year_experience_value(field, answer):
+                return None
+            return answer
     return None
 
 
@@ -834,6 +863,8 @@ async def fill_safe(
     resume_uploaded = await upload_resume(page, resume_path)
     if resume_uploaded:
         logger.info("Uploaded resume into the application resume/CV field.")
+    if await expand_profile_sections(page, profile):
+        fields = await inspect(page)
 
     deterministic_filled = []
     radio_filled = await _fill_verified_radio_answers(page, profile)

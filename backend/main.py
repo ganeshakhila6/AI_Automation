@@ -1556,16 +1556,6 @@ async def _run_application(aid:str):
             if stored_password:
                 authorized_password = stored_password
                 resume_profile["portal_password"] = stored_password
-        if not authorized_password:
-            await set_application_status(
-                "Opened for manual entry",
-                error_details=(
-                    "No authorized password was found in the supporting DOCX. "
-                    "Add the explicitly labeled password and start a new attempt."
-                ),
-            )
-            return
-
         model_safe_candidate_source_text = candidate_source_text
         if authorized_password:
             model_safe_candidate_source_text = model_safe_candidate_source_text.replace(

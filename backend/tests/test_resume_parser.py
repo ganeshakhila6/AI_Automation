@@ -1,6 +1,14 @@
+import tempfile
 import unittest
+from pathlib import Path
+
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 from backend.services.resume_parser import (
+    extract,
     extract_portal_password,
     merge_profile,
     profile,
@@ -18,6 +26,42 @@ class ResumeProfileExtractionTests(unittest.TestCase):
         self.assertEqual(extracted["last_name"], "Akhila Sistla")
         self.assertEqual(extracted["full_name"], "Ganesh Akhila Sistla")
         self.assertEqual(extracted["phone"], "+91 9030228941")
+
+    def test_extracts_linkedin_url_from_resume_text(self):
+        parsed = profile(
+            "Avery Jordan\nLinkedIn\nhttps://www.linkedin.com/in/avery-jordan\n"
+        )
+
+        self.assertEqual(
+            parsed["linkedin_url"],
+            "https://www.linkedin.com/in/avery-jordan",
+        )
+
+    def test_extracts_linkedin_target_from_docx_hyperlink(self):
+        target_url = "https://www.linkedin.com/in/avery-jordan"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "resume.docx"
+            document = Document()
+            document.add_paragraph("Avery Jordan")
+            paragraph = document.add_paragraph()
+            relationship_id = document.part.relate_to(
+                target_url,
+                RT.HYPERLINK,
+                is_external=True,
+            )
+            hyperlink = OxmlElement("w:hyperlink")
+            hyperlink.set(qn("r:id"), relationship_id)
+            run = OxmlElement("w:r")
+            text = OxmlElement("w:t")
+            text.text = "LinkedIn"
+            run.append(text)
+            hyperlink.append(run)
+            paragraph._p.append(hyperlink)
+            document.save(path)
+
+            parsed = profile(extract(path))
+
+        self.assertEqual(parsed["linkedin_url"], target_url)
 
     def test_extracts_country_of_residence_alias(self):
         supporting = supporting_profile(

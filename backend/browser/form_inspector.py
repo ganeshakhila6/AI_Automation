@@ -134,6 +134,95 @@ async def inspect(page: Page) -> list[dict]:
     )
 
 
+async def expand_profile_sections(page: Page, profile: dict) -> bool:
+    requested = []
+    for key in ("experience", "education"):
+        value = profile.get(key)
+        if isinstance(value, str):
+            has_value = bool(value.strip())
+        elif isinstance(value, list):
+            has_value = any(str(item).strip() for item in value)
+        else:
+            has_value = bool(value)
+        if has_value:
+            requested.append(key)
+    if page.is_closed() or not requested:
+        return False
+
+    controls = page.locator(
+        'button:not([disabled]), [role="button"]:not([aria-disabled="true"])'
+    )
+    expanded = False
+    for category in requested:
+        try:
+            candidate = await controls.evaluate_all(
+                """(elements, targetCategory) => {
+                  const visible = el => !!(
+                    el.offsetWidth || el.offsetHeight || el.getClientRects().length
+                  );
+                  const categoryPattern = {
+                    experience: /\\b(?:experience|employment|work history|job history)\\b/i,
+                    education: /\\b(?:education|academic|qualification|degree)\\b/i
+                  }[targetCategory];
+                  const categoryIn = value => categoryPattern.test(value || '');
+                  return elements.map((el, index) => {
+                    const label = [
+                      el.getAttribute('aria-label'),
+                      el.getAttribute('title'),
+                      el.innerText,
+                      el.textContent
+                    ].filter(Boolean).join(' ').replace(/\\s+/g, ' ').trim();
+                    if (
+                      !visible(el)
+                      || !(/\\badd\\b/i.test(label) || /^[+＋]$/.test(label))
+                      || el.matches('button[type="submit"]')
+                      || (el.closest('form') && el.matches('button:not([type])'))
+                    ) return null;
+
+                    let section = null;
+                    let node = el.parentElement;
+                    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+                      const marker = [
+                        node.id,
+                        typeof node.className === 'string' ? node.className : ''
+                      ].join(' ');
+                      const text = (node.innerText || '').replace(/\\s+/g, ' ').trim();
+                      if (
+                        categoryIn(marker)
+                        || node.matches('fieldset, section, [role="group"]')
+                        || (categoryIn(text) && (/\\badd\\b/i.test(label) || /^[+＋]$/.test(label)))
+                      ) {
+                        section = node;
+                        if (categoryIn(marker) || categoryIn(text)) break;
+                      }
+                    }
+                    if (!section) return null;
+                    const sectionText = [
+                      section.id,
+                      typeof section.className === 'string' ? section.className : '',
+                      section.innerText || ''
+                    ].join(' ');
+                    if (!categoryIn(sectionText)) return null;
+                    const hasFields = [...section.querySelectorAll(
+                      'input:not([type="hidden"]):not([type="button"]):not([type="submit"]), textarea, select, [role="combobox"]'
+                    )].some(visible);
+                    return !hasFields ? {index, category: targetCategory} : null;
+                  }).find(Boolean);
+                }""",
+                category,
+            )
+            if not candidate:
+                continue
+            await controls.nth(candidate["index"]).click(timeout=5000)
+            await page.wait_for_timeout(250)
+            expanded = True
+        except PlaywrightError:
+            if page.is_closed():
+                return expanded
+            raise
+    return expanded
+
+
 async def has_authentication_gate(page: Page) -> bool:
     if page.is_closed():
         return False
@@ -1435,6 +1524,8 @@ async def open_application_form(
                     await page.wait_for_timeout(1000)
         except PlaywrightError:
             pass
+    await accept_cookie_consent(page)
+    await dismiss_chatbot_overlay(page)
     if profile is not None:
         controller_result = await run_open_application_controller(
             page,
@@ -1443,8 +1534,14 @@ async def open_application_form(
             resume_text,
             max_steps=3,
         )
-        if controller_result.status != "controller_unavailable":
-            return controller_result.page
+        page = controller_result.page
+        await accept_cookie_consent(page)
+        await dismiss_chatbot_overlay(page)
+        if controller_result.status not in {
+            "controller_unavailable",
+            "max_steps_reached",
+        }:
+            return page
 
     try:
         if has_application_fields(await inspect(page)):
@@ -1452,10 +1549,6 @@ async def open_application_form(
     except PlaywrightError:
         if page.is_closed():
             return page
-
-    # Always begin a job-page run with consent/chatbot discovery, in that order.
-    await accept_cookie_consent(page)
-    await dismiss_chatbot_overlay(page)
 
     async def find_vision_actions() -> list[dict]:
         await _scroll_to_bottom(page)

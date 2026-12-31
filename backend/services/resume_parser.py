@@ -47,6 +47,12 @@ def extract(path: Path) -> str:
         for table in document.tables:
             for row in table.rows:
                 sections.append(" | ".join(cell.text.strip() for cell in row.cells if cell.text.strip()))
+        sections.extend(
+            relationship.target_ref
+            for relationship in document.part.rels.values()
+            if relationship.is_external
+            and relationship.reltype.endswith("/hyperlink")
+        )
         return "\n".join(sections)
     raise ValueError("Only PDF and DOCX are supported")
 
@@ -175,6 +181,14 @@ def _extract_skills(lines: list[str]) -> list[str]:
     return skills
 
 
+def _extract_profile_url(text: str, pattern: str) -> str | None:
+    match = re.search(pattern, text, re.IGNORECASE)
+    if not match:
+        return None
+    value = match.group(0).rstrip(".,;:)]}")
+    return value if value.lower().startswith(("http://", "https://")) else f"https://{value}"
+
+
 def profile(text: str) -> dict:
     structured = _structured_name_profile(text)
     email = re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", text)
@@ -225,8 +239,14 @@ def profile(text: str) -> dict:
         "certifications": _clean_section_lines(sections.get("certifications", [])),
         "projects": _clean_section_lines(sections.get("projects", [])),
         "portfolio_url": None,
-        "linkedin_url": None,
-        "github_url": None,
+        "linkedin_url": _extract_profile_url(
+            text,
+            r"(?:https?://)?(?:www\.)?linkedin\.com/(?:in|pub)/[^\s<>'\"]+",
+        ),
+        "github_url": _extract_profile_url(
+            text,
+            r"(?:https?://)?(?:www\.)?github\.com/[A-Za-z0-9-]+",
+        ),
     }
 
 
