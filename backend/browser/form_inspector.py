@@ -818,6 +818,145 @@ async def click_forgot_password_action(page: Page) -> bool:
     return False
 
 
+async def fill_recovery_email(page: Page, email: str) -> bool:
+    if page.is_closed() or not email:
+        return False
+    inputs = page.locator(
+        'input[type="email"]:visible, input[type="text"]:visible, '
+        'input:not([type="hidden"]):visible'
+    )
+    for index in range(await inputs.count()):
+        locator = inputs.nth(index)
+        try:
+            attributes = " ".join(filter(None, [
+                await locator.get_attribute("name"),
+                await locator.get_attribute("id"),
+                await locator.get_attribute("placeholder"),
+                await locator.get_attribute("aria-label"),
+                await locator.get_attribute("autocomplete"),
+                await locator.evaluate(
+                    "element => [...(element.labels || [])]"
+                    ".map(label => label.innerText).join(' ')"
+                ),
+            ])).casefold()
+            input_type = (await locator.get_attribute("type") or "").casefold()
+            if input_type == "password":
+                continue
+            if input_type != "email" and not re.search(
+                r"\b(?:email|e-mail|username|account)\b",
+                attributes,
+            ):
+                continue
+            await locator.fill(email)
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            await locator.dispatch_event("blur")
+            return (await locator.input_value()).strip() == email
+        except PlaywrightError:
+            continue
+    return False
+
+
+async def click_recovery_submit(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    script = """() => {
+      const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const forms = [...document.querySelectorAll('form')].filter(visible);
+      const isRecoveryForm = form => {
+        const text = (form.innerText || '').replace(/\\s+/g, ' ').trim();
+        const controls = [...form.querySelectorAll('input, textarea, select')].filter(visible);
+        return /forgot|reset|verification|verify|send (?:code|otp)|continue|email/i.test(text)
+          && controls.some(el => {
+            const type = (el.type || '').toLowerCase();
+            const attrs = [
+              el.name, el.id, el.placeholder, el.getAttribute('aria-label'),
+              el.autocomplete
+            ].filter(Boolean).join(' ').toLowerCase();
+            return type !== 'password'
+              && /email|e-mail|username|account/i.test(attrs);
+          });
+      };
+      const textOf = el => (el.innerText || el.value || el.getAttribute('aria-label') || '')
+        .replace(/\\s+/g, ' ').trim();
+      const pattern = /send (?:verification )?(?:code|otp)|continue|next|verify|submit|reset password/i;
+      for (const form of forms) {
+        if (!isRecoveryForm(form)) continue;
+        const buttons = [...form.querySelectorAll(
+          'button, input[type="submit"], [role="button"]'
+        )].filter(visible).filter(el => !el.disabled);
+        const button = buttons.find(el => pattern.test(textOf(el))) || buttons[0];
+        if (button) {
+          button.click();
+          return true;
+        }
+      }
+      return false;
+    }"""
+    try:
+        if await page.evaluate(script):
+            await page.wait_for_timeout(1500)
+            return True
+    except PlaywrightError:
+        if page.is_closed():
+            return False
+    pattern = re.compile(
+        r"\b(?:send (?:verification )?(?:code|otp)|continue|next|verify|submit|reset password)\b",
+        re.I,
+    )
+    for role in ("button", "link"):
+        locator = page.get_by_role(role, name=pattern)
+        if await locator.count():
+            try:
+                await locator.first.click(timeout=5000)
+                await page.wait_for_timeout(1500)
+                return True
+            except PlaywrightError:
+                continue
+    return False
+
+
+async def fill_password_reset(page: Page, password: str) -> bool:
+    if page.is_closed() or not password:
+        return False
+    inputs = page.locator('input[type="password"]:visible')
+    count = await inputs.count()
+    if count == 0:
+        return False
+    filled = 0
+    for index in range(count):
+        locator = inputs.nth(index)
+        try:
+            await locator.fill(password)
+            await locator.dispatch_event("input")
+            await locator.dispatch_event("change")
+            await locator.dispatch_event("blur")
+            if (await locator.input_value()) == password:
+                filled += 1
+        except PlaywrightError:
+            continue
+    return filled > 0
+
+
+async def click_password_reset_submit(page: Page) -> bool:
+    if page.is_closed():
+        return False
+    pattern = re.compile(
+        r"\b(?:reset password|change password|save password|submit|continue|next|verify)\b",
+        re.I,
+    )
+    for role in ("button", "link"):
+        locator = page.get_by_role(role, name=pattern)
+        if await locator.count():
+            try:
+                await locator.first.click(timeout=5000)
+                await page.wait_for_timeout(1500)
+                return True
+            except PlaywrightError:
+                continue
+    return False
+
+
 async def click_account_creation_action(page: Page) -> bool:
     if page.is_closed():
         return False

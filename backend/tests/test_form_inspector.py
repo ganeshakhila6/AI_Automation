@@ -849,6 +849,30 @@ class ApplicationFormDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await form_inspector.click_forgot_password_action(page))
             await browser.close()
 
+    async def test_recovery_email_and_submit_button_are_executed(self):
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(
+                """<form onsubmit="return false">
+                    <label>Email Address<input type="email" id="recoveryEmail"></label>
+                    <button type="submit">Send Verification Code</button>
+                </form>"""
+            )
+
+            self.assertTrue(
+                await form_inspector.fill_recovery_email(
+                    page,
+                    "candidate@example.com",
+                )
+            )
+            self.assertTrue(await form_inspector.click_recovery_submit(page))
+            self.assertEqual(
+                await page.locator("#recoveryEmail").input_value(),
+                "candidate@example.com",
+            )
+            await browser.close()
+
     async def test_ey_apply_dropdown_opens_application_option(self):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)

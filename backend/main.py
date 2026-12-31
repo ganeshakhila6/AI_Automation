@@ -32,6 +32,10 @@ from backend.browser.form_inspector import (
     fill_signup_profile_fields,
     fill_generic_registration_fields,
     fill_one_time_code,
+    fill_recovery_email,
+    click_recovery_submit,
+    fill_password_reset,
+    click_password_reset_submit,
     has_account_exists_message,
     click_forgot_password_action,
     has_automation_challenge,
@@ -1780,6 +1784,76 @@ async def _run_application(aid:str):
                     raise
             return False
 
+        async def run_password_recovery(
+            current_page: Page,
+            recovery_email: str,
+            recovery_password: str,
+        ) -> bool:
+            await set_application_status(
+                "Recovering password",
+                error_details="The account already exists. Starting password recovery.",
+            )
+            if not await click_forgot_password_action(current_page):
+                return False
+            await current_page.wait_for_timeout(1500)
+            if not await fill_recovery_email(current_page, recovery_email):
+                return False
+            if not await click_recovery_submit(current_page):
+                return False
+            await current_page.wait_for_timeout(1500)
+
+            otp_filled = False
+            if await has_one_time_code_input(current_page):
+                code, request_id, manual_message = await wait_for_candidate_otp(
+                    current_page
+                )
+                if code:
+                    otp_filled = await fill_one_time_code(current_page, code)
+                    if otp_filled:
+                        await submit_one_time_code(current_page)
+                        await current_page.wait_for_timeout(1500)
+                        if request_id:
+                            await db.update_otp_request_status(
+                                request_id,
+                                "code_filled",
+                                datetime.now(timezone.utc),
+                            )
+                if not otp_filled:
+                    await set_application_status(
+                        "Waiting for manual login",
+                        error_details=manual_message or (
+                            "The password recovery verification code could not be "
+                            "completed automatically."
+                        ),
+                    )
+                    return False
+
+            password_filled = await fill_password_reset(
+                current_page,
+                recovery_password,
+            )
+            if not password_filled:
+                await set_application_status(
+                    "Waiting for manual login",
+                    error_details=(
+                        "Password recovery reached a reset page, but the password "
+                        "fields could not be identified."
+                    ),
+                )
+                return False
+            if not await click_password_reset_submit(current_page):
+                return False
+            await current_page.wait_for_timeout(1500)
+
+            login_filled, login_password_filled = await fill_portal_credentials(
+                current_page,
+                recovery_email,
+                recovery_password,
+            )
+            if not login_filled or not login_password_filled:
+                return False
+            return await click_authentication_submit(current_page, registration=False)
+
         if not await wait_for_manual_cookie_consent(page):
             return
         opened_page = await open_application_page(page)
@@ -1971,12 +2045,11 @@ async def _run_application(aid:str):
                                 "instead of creating another account."
                             ),
                         )
-                        if await click_forgot_password_action(current_page):
-                            await fill_portal_credentials(
-                                current_page,
-                                email,
-                                password,
-                            )
+                        await run_password_recovery(
+                            current_page,
+                            email,
+                            password,
+                        )
 
                     if await has_account_exists_message(current_page):
                         await set_application_status(
@@ -1986,13 +2059,11 @@ async def _run_application(aid:str):
                                 "starting password recovery."
                             ),
                         )
-                        recovered = await click_forgot_password_action(current_page)
-                        if recovered:
-                            await fill_portal_credentials(
-                                current_page,
-                                email,
-                                password,
-                            )
+                        await run_password_recovery(
+                            current_page,
+                            email,
+                            password,
+                        )
 
                 if not current_page.is_closed() and await has_authentication_gate(current_page):
                     if not signup_attempted and await click_account_creation_action(current_page):
